@@ -1356,7 +1356,7 @@ clean:
 ---
 
 :::tip[Instrument it]
-The userspace GPIO, I2C, and SPI code in this lesson is already an instrument; point it at a real sensor instead of an LED. Wire a BME280 (temperature, humidity, pressure) on I2C or an ADXL345 on SPI, read it with the same libgpiod and spidev calls, and the Pi becomes a logger with a full Linux stack behind it. A short Python service can then [stream the readings](/education/iot-systems/) and let siliconwit.io [chart them and alert on a limit](https://siliconwit.io); when the timing has to be tight, push the front end onto an [MCU](/education/sensor-actuator-interfacing-stm32/) and let the Pi aggregate.
+The userspace GPIO, I2C, and SPI code in this lesson is already an instrument; point it at a real sensor instead of an LED. Wire a BME280 (temperature, humidity, pressure) on I2C or an ADXL345 on SPI, read it with the same libgpiod and spidev calls, and the Pi becomes a logger with a full Linux stack behind it. A short Python service can then [stream the readings](/education/iot-systems/) to a broker and a database you run, to chart them and alert on a limit; when the timing has to be tight, push the front end onto an [MCU](/education/sensor-actuator-interfacing-stm32/) and let the Pi aggregate.
 :::
 
 ## Exercises

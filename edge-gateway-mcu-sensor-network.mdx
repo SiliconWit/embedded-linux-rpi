@@ -1404,34 +1404,35 @@ The original ESP32 has no native USB peripheral at all. The STM32F103 has no USB
 
 The local dashboard serves people on the site. An owner in another town, or a team with several sites, needs the readings somewhere they can reach, with an alert when a value is wrong and nobody is near. That is the work of a remote platform. It watches and records. It does not replace the limits in the nodes, and the site must keep working when the link is down.
 
-The gateway can forward sensor data to any cloud MQTT broker. The examples in this lesson use [SiliconWit.io](https://siliconwit.io), which accepts MQTT on `mqtt.siliconwit.io:8883` (TLS) and provides live dashboards, configurable alerts (email, SMS, Discord, Slack, Telegram), remote device control, anomaly detection, and a REST API for custom integrations. The free tier supports 3 devices with 7-day data retention, enough to complete this lesson.
+The gateway can forward sensor data to any MQTT broker that it can reach over TLS: a second Mosquitto that you run on a server (the [broker lesson](/education/iot-systems/mqtt-broker-setup-secure-connection/) of the IoT course sets one up), a hosted broker such as HiveMQ, EMQX or AWS IoT Core, or [SiliconWit.io](https://siliconwit.io), our monitoring service. The examples below use a broker of your own at `broker.example.com`; for any other, change the address and the credentials.
 
-You can use any other MQTT broker (HiveMQ, EMQX, AWS IoT Core, your own Mosquitto instance) by changing the broker address and credentials. There are two ways to forward: the bridge built into Mosquitto, and a program of your own that sends the data over HTTP.
+There are two ways to forward: the bridge built into Mosquitto, and a program of your own that sends the data over HTTP.
 
 ### Mosquitto Bridge Configuration
 
-A bridge is a connection that the local broker itself opens to a remote broker. Mosquitto then forwards every message whose topic matches the patterns you list, and no extra program is needed. The device ID and access token in the file are placeholders for the values the platform gives you:
+A bridge is a connection that the local broker itself opens to a remote broker. Mosquitto then forwards every message whose topic matches the patterns you list, and no extra program is needed. The user name and password in the file are placeholders for the account on the remote broker:
 
 ```bash title="mqtt/bridge.conf"
 # Bridge to cloud MQTT broker
 # Place this file in /etc/mosquitto/conf.d/
 
 connection cloud-bridge
-address mqtt.siliconwit.io:8883
+address broker.example.com:8883
 
-# TLS settings
+# TLS settings (the system bundle suits a broker with a public
+# certificate; for a self-signed broker give its ca.crt)
 bridge_cafile /etc/ssl/certs/ca-certificates.crt
 bridge_tls_version tlsv1.2
 
-# Authentication (use your SiliconWit.io Device ID and Access Token)
-remote_username your_device_id
-remote_password your_access_token
+# Authentication (the gateway's account on the remote broker)
+remote_username rpi-01
+remote_password your_password
 
 # Topic mapping: local topic -> remote topic
 # Pattern: topic direction QoS local-prefix remote-prefix
-# SiliconWit.io publish topic format: d/{device_id}/t
-topic sensor/# out 1 "" d/your_device_id/t/
-topic events/# out 1 "" d/your_device_id/t/
+# The remote side keeps the local names under the prefix site-a/
+topic sensor/# out 1 "" site-a/
+topic events/# out 1 "" site-a/
 
 # Connection behavior
 start_type automatic
@@ -1449,7 +1450,9 @@ notifications true
 notification_topic gateway/rpi-01/status
 ```
 
-With this configuration, a message published locally on `sensor/esp32-01/temperature` arrives at SiliconWit.io under your device's data topic. The `out` direction means messages flow from local to remote only. Change to `both` and add a subscribe topic (`d/your_device_id/c/#`) if you want to receive commands from the cloud, for example to toggle a relay or adjust a threshold remotely through the SiliconWit.io dashboard.
+With this configuration, a message published locally on `sensor/esp32-01/temperature` arrives on the remote broker as `site-a/sensor/esp32-01/temperature`. The `out` direction means messages flow from local to remote only. Add an `in` line such as `topic commands/# in 1 "" site-a/` if you want to receive commands from the remote side, for example to toggle a relay or adjust a threshold remotely.
+
+To forward to SiliconWit.io instead, set `address mqtt.siliconwit.io:8883` and the device ID and access token it gives you, and map one JSON summary topic exactly onto `d/<device id>/t`, as the [bridge section of the broker lesson](/education/iot-systems/mqtt-broker-setup-secure-connection/#mosquitto-bridge-configuration) shows. It takes telemetry only on that exact topic, so the `site-a/` prefix above does not suit it.
 
 Treat a remote command as a request that may arrive late or not at all. The node that receives it checks it against its own limits before it acts, and it keeps those limits when no command comes.
 
@@ -1474,7 +1477,7 @@ import urllib.request
 import urllib.error
 
 DB_PATH = "/var/lib/gateway/sensor_data.db"
-API_URL = os.environ.get("CLOUD_API_URL", "https://api.siliconwit.io/v1/ingest")
+API_URL = os.environ.get("CLOUD_API_URL", "https://your-server.example.com/api/ingest")
 API_KEY = os.environ.get("CLOUD_API_KEY", "")
 BATCH_SIZE = 50
 INTERVAL = 60  # seconds between batches
@@ -1542,7 +1545,7 @@ if __name__ == "__main__":
 
 This method works with any cloud service that accepts HTTP. The state file ensures no readings are sent twice, even across service restarts.
 
-If you are using [SiliconWit.io](https://siliconwit.io), your data appears on the dashboard automatically once the bridge connects: live charts, threshold alerts, and remote device control work without any additional cloud code. If you are using a different broker, the MQTT messages arrive in the same standard format and can be consumed by any subscriber.
+On your own broker, any subscriber can use these messages: Telegraf can write them into a database, Grafana can chart them and a rule can raise alerts (the [IoT course](/education/iot-systems/) builds each one). On SiliconWit.io the charts and threshold alerts come with the service, with no cloud code of your own.
 
 ## Packaging as a Yocto Recipe
 
@@ -1839,15 +1842,15 @@ Write the image to a card, then test the path of a reading one stage at a time: 
 
 9. **Verify cloud forwarding**
 
-   A message that left the gateway has not yet been shown to arrive. If you configured the MQTT bridge, subscribe to the cloud broker and check that messages arrive:
+   A message that left the gateway has not yet been shown to arrive. If you configured the MQTT bridge, subscribe to the remote broker and check that messages arrive:
 
    ```bash
-   mosquitto_sub -h mqtt.siliconwit.io -p 8883 --cafile /etc/ssl/certs/ca-certificates.crt \
-       -u your_device_id -P your_access_token \
-       -t "d/your_device_id/t/#" -v
+   mosquitto_sub -h broker.example.com -p 8883 --cafile /etc/ssl/certs/ca-certificates.crt \
+       -u rpi-01 -P your_password \
+       -t "site-a/#" -v
    ```
 
-   Messages from local sensor topics should appear under the `d/your_device_id/t/` prefix that the bridge adds, for example `d/your_device_id/t/sensor/esp32-01/temperature`. The bridge also publishes its connection state (1 or 0) on `gateway/rpi-01/status`.
+   Messages from local sensor topics should appear under the `site-a/` prefix that the bridge adds, for example `site-a/sensor/esp32-01/temperature`. The bridge also publishes its connection state (1 or 0) on `gateway/rpi-01/status`.
 
 </Steps>
 
@@ -2010,7 +2013,7 @@ Use the A/B root filesystem layout of the Yocto lesson. An update of a gateway t
 A bad update then cannot leave the gateway offline for good.
 
 :::tip[Instrument it]
-This gateway is the instrumentation layer: the MCU nodes do the [sensing and actuating](/education/sensor-actuator-interfacing-stm32/), and the Pi collects, buffers, and forwards. Give the gateway itself something to report too (CPU temperature, link quality, queue depth, free disk), so you can see the health of the gateway and not only of the sensors. Point the upstream side at siliconwit.io and the whole fleet becomes one place you can [watch, alert on, and command](https://siliconwit.io), while the gateway keeps its local record when the link drops.
+This gateway is the instrumentation layer: the MCU nodes do the [sensing and actuating](/education/sensor-actuator-interfacing-stm32/), and the Pi collects, buffers, and forwards. Give the gateway itself something to report too (CPU temperature, link quality, queue depth, free disk), so you can see the health of the gateway and not only of the sensors. Point the upstream side at a broker you run, or at [siliconwit.io](https://siliconwit.io), and the whole fleet becomes one place to watch, alert on and command, while the gateway keeps its local record when the link drops; either works with any MQTT client.
 :::
 
 ## What You Have Built
