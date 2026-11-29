@@ -1404,7 +1404,7 @@ The original ESP32 has no native USB peripheral at all. The STM32F103 has no USB
 
 The local dashboard serves people on the site. An owner in another town, or a team with several sites, needs the readings somewhere they can reach, with an alert when a value is wrong and nobody is near. That is the work of a remote platform. It watches and records. It does not replace the limits in the nodes, and the site must keep working when the link is down.
 
-The gateway can forward sensor data to any MQTT broker that it can reach over TLS: a second Mosquitto that you run on a server (the [broker lesson](/education/iot-systems/mqtt-broker-setup-secure-connection/) of the IoT course sets one up), a hosted broker such as HiveMQ, EMQX or AWS IoT Core, or [SiliconWit.io](https://siliconwit.io), our monitoring service. The examples below use a broker of your own at `broker.example.com`; for any other, change the address and the credentials.
+The gateway can forward sensor data to any MQTT broker that it can reach over TLS: a second Mosquitto that you run on a server (the [broker lesson](/education/iot-systems/mqtt-broker-setup-secure-connection/) of the IoT course sets one up), or [SiliconWit.io](https://siliconwit.io), our monitoring service. The examples below use a broker of your own at `broker.example.com`; for any other, change the address and the credentials.
 
 There are two ways to forward: the bridge built into Mosquitto, and a program of your own that sends the data over HTTP.
 
