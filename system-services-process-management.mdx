@@ -61,7 +61,7 @@ While the daemon is active it must report every few seconds that it is alive. A 
     ▼
   [Inactive] ──► [Activating] ──► [Active]
                                      │
-                      watchdog ping  │ WatchdogSec=15
+                      watchdog ping  │ WatchdogSec=10
                       every 5 s ◄────┘
                                      │
                       crash / kill   │
@@ -69,7 +69,7 @@ While the daemon is active it must report every few seconds that it is alive. A 
                                  [Failed]
                                      │
                       Restart=on-failure
-                      RestartSec=3   │
+                      RestartSec=1   │
                                      ▼
                                  [Activating] ──► [Active]
 ```
@@ -257,7 +257,7 @@ About half of the long listing is the BME280 arithmetic of the Buildroot package
 #define BME280_REG_DATA     0xF7
 #define BME280_CHIP_ID      0x60
 
-/* Watchdog kick period: well inside the 15 s watchdog timeouts */
+/* Watchdog kick period: half of WatchdogSec=10, well inside the 15 s hardware timeout */
 #define WATCHDOG_KICK_MS    5000
 
 /* Calibration data storage */
@@ -780,7 +780,7 @@ int main(int argc, char *argv[])
         }
 
         /* Kick both watchdogs every 5 s. This is separate from sampling,
-           so a long sample interval cannot starve the 15 s watchdogs. */
+           so a long sample interval cannot starve the watchdogs. */
         long since_kick_ms = (now.tv_sec - last_kick.tv_sec) * 1000
                            + (now.tv_nsec - last_kick.tv_nsec) / 1000000;
         if (since_kick_ms >= WATCHDOG_KICK_MS) {
@@ -996,11 +996,11 @@ ExecStart=/usr/local/bin/sensor-monitord 1000
 NotifyAccess=main
 
 # Watchdog: daemon must call sd_notify("WATCHDOG=1") within this interval
-WatchdogSec=15
+WatchdogSec=10
 
 # Restart policy
 Restart=on-failure
-RestartSec=3
+RestartSec=1
 
 # Resource limits (cgroup-based)
 MemoryMax=32M
@@ -1027,9 +1027,9 @@ What the main directives do:
 | Directive | Purpose |
 |-----------|---------|
 | `Type=notify` | systemd waits for the daemon to send `READY=1` with `sd_notify` before it marks the service as active |
-| `WatchdogSec=15` | If the daemon does not call `sd_notify("WATCHDOG=1")` within 15 seconds, systemd treats it as hung and kills it. `Restart=on-failure` then starts it again |
+| `WatchdogSec=10` | If the daemon does not call `sd_notify("WATCHDOG=1")` within 10 seconds, systemd treats it as hung and kills it. `Restart=on-failure` then starts it again |
 | `Restart=on-failure` | Restart the daemon only if it exits with a non-zero status or is killed by a signal. A clean `exit(0)` does not cause a restart |
-| `RestartSec=3` | Wait 3 seconds before each restart |
+| `RestartSec=1` | Wait 1 second before each restart, so the new daemon kicks the hardware watchdog again before its 15 s reset |
 | `StartLimitIntervalSec=60` and `StartLimitBurst=5` | Set in the `[Unit]` section. Allow at most 5 starts within 60 seconds. If the daemon keeps crashing, systemd stops trying and leaves the unit as "failed" |
 | `MemoryMax=32M` | Kill the process if it uses more than 32 MB of memory, so a memory leak cannot take the memory of other services (the Pi Zero 2 W has 512 MB) |
 | `CPUQuota=25%` | Limit the daemon to 25% of one CPU core, of the four on the Pi Zero 2 W |
@@ -1057,6 +1057,8 @@ The sensor daemon uses two watchdogs, one above the other:
 
    The daemon also writes to `/dev/watchdog`. This timer is in the chip, so it still counts when systemd or the kernel has stopped. It catches a fault of the whole system by a reboot of the board.
 
+   Keep the software timeout shorter than the hardware one. With `WatchdogSec=10` and `RestartSec=1`, a hung daemon is killed at 10 s and its replacement kicks `/dev/watchdog` again near 12 s, before the board's 15 s reset. With equal timeouts, the board would reset at the same moment systemd kills the daemon, and every hang would cost a full reboot.
+
 </Steps>
 
 Enable the hardware watchdog on the Pi by adding this to `/boot/config.txt`:
@@ -1079,7 +1081,7 @@ The default timeout is 15 seconds. You can read and set the timeout through the 
 # Freeze the daemon (simulates a hang)
 sudo kill -STOP $(pidof sensor-monitord)
 
-# Within 15 seconds, systemd detects the missing heartbeat:
+# Within 10 seconds, systemd detects the missing heartbeat:
 journalctl -u sensor-monitord --since "1 minute ago"
 # You will see: "Watchdog timeout (limit 15s)!"
 # Followed by: "sensor-monitord.service: Watchdog timeout..."
@@ -1418,9 +1420,9 @@ After=local-fs.target
 Type=notify
 ExecStart=/usr/local/bin/sensor-monitord 1000
 NotifyAccess=main
-WatchdogSec=15
+WatchdogSec=10
 Restart=on-failure
-RestartSec=3
+RestartSec=1
 MemoryMax=32M
 CPUQuota=25%
 
@@ -1554,8 +1556,8 @@ Copy the daemon and the unit file to the Pi, then test each promise of the unit 
    # Kill the daemon with SIGKILL (simulates a crash)
    sudo kill -9 $(pidof sensor-monitord)
 
-   # Wait 3 seconds (RestartSec=3), then check
-   sleep 4
+   # Wait 1 second (RestartSec=1), then check
+   sleep 2
    sudo systemctl status sensor-monitord.service
    ```
 
@@ -1571,8 +1573,8 @@ Copy the daemon and the unit file to the Pi, then test each promise of the unit 
    # Freeze the daemon
    sudo kill -STOP $(pidof sensor-monitord)
 
-   # Wait for WatchdogSec (15s) + RestartSec (3s)
-   sleep 20
+   # Wait for WatchdogSec (10s) + RestartSec (1s)
+   sleep 13
    sudo systemctl status sensor-monitord.service
    ```
 
@@ -1607,11 +1609,11 @@ Copy the daemon and the unit file to the Pi, then test each promise of the unit 
 <InArticleAd />
 
 
-The exercises use this lesson's daemon and unit file: the daemon kicks both watchdogs every 5 s, `WatchdogSec=15`, `RestartSec=3`, the hardware watchdog resets the board after 15 s without a kick, `MemoryMax=32M`, `CPUQuota=25%`, and a ring buffer of 1,000 readings in shared memory. The Pi Zero 2 W has four cores and about 440 MB of memory for Linux.
+The exercises use this lesson's daemon and unit file: the daemon kicks both watchdogs every 5 s, `WatchdogSec=10`, `RestartSec=1`, the hardware watchdog resets the board after 15 s without a kick, `MemoryMax=32M`, `CPUQuota=25%`, and a ring buffer of 1,000 readings in shared memory. The Pi Zero 2 W has four cores and about 440 MB of memory for Linux.
 
 ### Exercise 1: Which watchdog acts first
 
-A sensor daemon in a pump house hangs: the process exists but its loop has stopped. The daemon kicks the systemd watchdog and the hardware watchdog in the same loop, so both stop at the same moment. Find out which recovery happens.
+A sensor daemon in a pump house hangs: the process exists but its loop has stopped. The daemon kicks the systemd watchdog and the hardware watchdog in the same loop, so both stop at the same moment. A first version of its unit file used `WatchdogSec=15` and `RestartSec=3`, the same 15 s as the hardware watchdog. Find out which recovery happens with that version, and why this lesson uses 10 s and 1 s.
 
 ```text title="Exercise 1: two timers after the last kick"
  last kick                         15 s
