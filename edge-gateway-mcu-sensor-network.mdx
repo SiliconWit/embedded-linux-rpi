@@ -2050,20 +2050,204 @@ The sensor nodes read and control with exact timing. The gateway stores, display
 <InArticleAd />
 
 
-<CardGrid>
-  <Card title="Exercise 1: Add Grafana to the Gateway" icon="pencil">
-    Replace the custom Flask dashboard with Grafana (or run both side by side). Install Grafana on the gateway image, configure it to read from the SQLite database (using the SQLite Grafana plugin), and create dashboards with alerting rules. Compare the resource usage (CPU, RAM) of Grafana versus the lightweight Flask dashboard on the RPi Zero 2 W.
-  </Card>
-  <Card title="Exercise 2: Two-Way MQTT Commands" icon="pencil">
-    Extend the gateway to send commands back to the MCU nodes. Add a `commands/#` topic tree where the dashboard can publish actuator commands (for example, turning on an LED or activating a relay). Modify the ESP32 firmware to subscribe to `commands/esp32-01/#` and execute received commands. Implement command acknowledgment so the dashboard shows whether a command was executed.
-  </Card>
-  <Card title="Exercise 3: LoRa Sensor Node Integration" icon="pencil">
-    Add an SX1276 LoRa module to the RPi Zero 2 W via SPI (using the spidev interface from the userspace GPIO, I2C and SPI lesson). Write a Python service that receives LoRa packets from a remote sensor node (placed outside Wi-Fi range) and republishes the data as MQTT messages on the local broker. This extends the gateway's range beyond Wi-Fi coverage.
-  </Card>
-  <Card title="Exercise 4: Containerized Gateway Services" icon="pencil">
-    Package the data logger, dashboard, and camera services as Docker containers (or Podman on the Yocto image). Create a docker-compose.yml that brings up all services with proper networking and volume mounts. Compare the startup time, memory overhead, and ease of updates between the containerized approach and the native systemd approach used in this lesson.
-  </Card>
-</CardGrid>
+The exercises use this lesson's gateway: nodes publish JSON readings to Mosquitto, the data logger writes about 150 bytes to SQLite for each reading and forwards a copy to the remote broker, old rows are deleted after 90 days, and the bridge queue is set by `max_queued_messages`. The site has 10 nodes with 3 sensors each, and each sensor reports once a minute.
+
+### Exercise 1: The monthly data of one site
+
+A cold store sends its readings to the remote platform through an LTE router. The SIM plan includes 150 MB a month, and each MB above it costs USD 0.05. Today each reading is one MQTT message. A change in the node firmware could send the three readings of a node as one message.
+
+```text title="Exercise 1: MB a month against the plan"
+ one each  ██████████████████████│███
+ batched   ████████████████      │
+ + images  ██████████████████    │
+                              150 MB
+```
+
+**Given:**
+- 10 nodes, 3 sensors, one reading a minute each; months of 30 days
+- One reading as one message: 190 bytes on the link (topic, JSON, MQTT, TCP, IP and TLS)
+- Three readings in one message: 270 bytes on the link
+- Keep-alive packets: 0.216 MB a day
+- Alarm pictures, if forwarded: 12 a day, 45 kB each
+
+**Find:** the MB a month with one message for each reading, the cost above the plan, the MB a month batched, and the MB batched with the pictures.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Messages.** $10 \times 3 \times 1{,}440 = 43{,}200$ a day. ✅
+
+2. **One each.** $43{,}200 \times 190 = 8.21$ MB a day, $\times 30 = 246.2$ MB, plus $0.216 \times 30 = 6.5$ MB of keep-alive: 252.7 MB. ✅
+
+3. **Cost.** $(252.7 - 150) \times 0.05 = $ USD 5.14 a month for this site. ✅
+
+4. **Batched.** $10 \times 1{,}440 = 14{,}400$ messages a day, $\times 270 = 3.89$ MB a day, 116.6 MB a month, plus 6.5: 123.1 MB, inside the plan. ✅
+
+5. **With pictures.** $12 \times 45 \times 30 = 16{,}200$ kB = 16.2 MB: 139.3 MB, still inside. ✅
+
+6. **The node payload.**
+
+   ```json
+   {"t": 1741790000, "temp": 3.42, "rh": 81.5, "door": 0}
+   ```
+   One topic per node, `sensor/esp32-01/all`, and the logger splits it into three rows. ✅
+
+7. **Answer and check.** <span data-check="252.7" data-unit="MB" data-label="A month, one message each" /> <span data-check="5.14" data-unit="USD" data-label="Cost above the plan" /> <span data-check="123.1" data-unit="MB" data-label="A month, batched" /> <span data-check="139.3" data-unit="MB" data-label="Batched with the pictures" /> Most of each 190 bytes is headers: batching saves the headers, not the readings. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Storage for 90 days
+
+The same site keeps its record on the gateway's data partition. A systemd timer deletes rows older than 90 days each night and then runs `VACUUM`, which needs free space as large as the database while it works.
+
+```text title="Exercise 2: storage against days"
+ MB │          ┌────────── steady
+    │        ╱
+    │      ╱
+    │    ╱
+    └──────────┼──────────── days
+               90
+```
+
+**Given:**
+- 43,200 rows a day, 150 bytes each
+- Alarm pictures: 12 a day, 45 kB each, also kept for 90 days
+- Data partition: 4 GB
+
+**Find:** the database growth a day, its size after 90 days, the steady total with the pictures, the free space `VACUUM` needs, and the days a 4 GB partition would last with no deletion.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **A day.** $43{,}200 \times 150 = 6.48$ MB of rows, plus $12 \times 45 = 0.54$ MB of pictures. ✅
+
+2. **Database at 90 days.** $6.48 \times 90 = 583.2$ MB. After that each night deletes about as much as the day added. ✅
+
+3. **Steady total.** $583.2 + 0.54 \times 90 = 583.2 + 48.6 = 631.8$ MB. ✅
+
+4. **For VACUUM.** Up to another 583.2 MB, so the peak is $631.8 + 583.2 = 1{,}215$ MB, still well inside 4 GB. ✅
+
+5. **No deletion.** $4{,}000 / 7.02 = 570$ days, a little over 1.5 years. ✅
+
+6. **The timer.**
+
+   ```ini
+   # gateway-db-trim.timer
+   [Timer]
+   OnCalendar=*-*-* 03:15:00
+   Persistent=true
+
+   [Install]
+   WantedBy=timers.target
+   ```
+   `Persistent=true` runs a missed trim at the next boot, after a night without power. ✅
+
+7. **Answer and check.** <span data-check="6.48" data-unit="MB" data-label="Database growth a day" /> <span data-check="583.2" data-unit="MB" data-label="Database after 90 days" /> <span data-check="631.8" data-unit="MB" data-label="Steady total" /> <span data-check="1215" data-unit="MB" data-label="Peak during VACUUM" /> <span data-check="570" data-unit="days" data-label="Days with no deletion" /> Run the trim at night, when the dashboard is not used: `VACUUM` blocks writes while it works. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A supply that holds up for a clean shutdown
+
+Power cuts are common at the site, and a cut during a database write can damage the file. A small hold-up supply lets the gateway shut down by itself: two supercapacitors in series behind an ideal diode, a boost converter that makes 5.1 V from 2.5 V to 5 V, and a divider that tells GPIO21 when the 5 V input is gone. `dtoverlay=gpio-shutdown` turns a low GPIO21 into a shutdown.
+
+```text title="Exercise 3: the hold-up supply"
+ 5 V in ──►|──┬──────► boost ──► Pi 5 V
+         ideal │        2.5-5 V
+         diode ═╪═ 2 x 10 F
+               │  in series
+ 5 V in ─ 10k ─┬─ 15k ─ GND
+               └──► GPIO21
+```
+
+**Given:**
+- Two 10 F, 2.7 V supercapacitors in series, charged to 5.0 V
+- The boost works down to 2.5 V, with 85 percent efficiency
+- Gateway: 1.8 W; with the camera running: 2.6 W
+- A clean shutdown takes 8 s
+- Divider: 10 kΩ from the 5 V input to GPIO21, 15 kΩ from GPIO21 to ground
+
+**Find:** the capacitance in series, the energy the boost can use, the hold-up time at 1.8 W and at 2.6 W, and the voltage at GPIO21 when the input is present.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **In series.** $10 / 2 = 5$ F, rated $2 \times 2.7 = 5.4$ V. ✅
+
+2. **Energy between 5.0 V and 2.5 V.** $\tfrac{1}{2} \times 5 \times (5.0^2 - 2.5^2) = 46.9$ J. ✅
+
+3. **Usable.** $0.85 \times 46.9 = 39.8$ J. ✅
+
+4. **Hold-up.** $39.8 / 1.8 = 22.1$ s; with the camera, $39.8 / 2.6 = 15.3$ s. Both are longer than the 8 s shutdown. ✅
+
+5. **GPIO21.** $5.0 \times 15 / (10 + 15) = 3.0$ V, a valid high below 3.3 V. When the input goes, the diode keeps the capacitors off the divider, and the 15 kΩ pulls GPIO21 low. ✅
+
+6. **The overlay line.**
+
+   ```ini
+   dtoverlay=gpio-shutdown,gpio_pin=21,active_low=1,gpio_pull=off
+   ```
+   The divider sets the level, so the internal pull is off. ✅
+
+7. **Answer and check.** <span data-check="5" data-unit="F" data-tol="0.01" data-label="Capacitance in series" /> <span data-check="39.8" data-unit="J" data-label="Usable energy" /> <span data-check="22.1" data-unit="s" data-label="Hold-up at 1.8 W" /> <span data-check="15.3" data-unit="s" data-label="Hold-up at 2.6 W" /> <span data-check="3.0" data-unit="V" data-label="GPIO21 with the input present" /> Supercapacitors lose capacity with age and heat: design for the hold-up at 70 percent of the rated capacitance, here 10.7 s with the camera. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: How long the bridge covers a lost link
+
+The LTE link of the site drops for hours at a time. While it is down, Mosquitto holds the messages for the bridge in RAM, up to `max_queued_messages`. The hardening section lowers that value from 1,000 to 100 to protect the broker from a faulty node.
+
+```text title="Exercise 4: messages kept while the link is down"
+ queue │      ___________ 1000 full
+       │    ╱
+       │  ╱ ___ 100 full
+       │ ╱╱
+       └──────────────── minutes
+```
+
+**Given:**
+- 43,200 messages a day reach the bridge, evenly
+- Link outage to cover: 4 hours
+- About 0.5 kB of RAM for each queued message
+
+**Find:** the messages a minute, the minutes of outage covered with 100 and with 1,000, the queue for 4 hours, and its RAM.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Rate.** $43{,}200 / 1{,}440 = 30$ messages a minute. ✅
+
+2. **Covered.** 100: $100 / 30 = 3.3$ minutes. 1,000: 33.3 minutes. ✅
+
+3. **4 hours.** $30 \times 240 = 7{,}200$ messages, $7{,}200 \times 0.5 = 3{,}600$ kB = 3.6 MB of RAM. ✅
+
+4. **The design.** A queue of 7,200 for every client would let a faulty node fill RAM, which is why the lesson lowers it. The record is already on the card: let the logger mark each row it has forwarded, and send the unmarked rows when the link returns.
+
+   ```sql
+   ALTER TABLE readings ADD COLUMN sent INTEGER DEFAULT 0;
+   SELECT id, device_id, sensor_type, value, timestamp
+     FROM readings WHERE sent = 0 ORDER BY id LIMIT 500;
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="30" data-unit="per minute" data-tol="0.5" data-label="Messages a minute" /> <span data-check="3.3" data-unit="min" data-label="Covered with 100" /> <span data-check="33.3" data-unit="min" data-label="Covered with 1000" /> <span data-check="7200" data-tol="0.5" data-label="Queue for 4 hours" /> <span data-check="3.6" data-unit="MB" data-label="RAM for that queue" /> A buffer on the card survives a reboot during the outage; a queue in RAM does not. ✅
+
+</Steps>
+
+</details>
 
 <EmbeddedLinuxRpiComments />
 
