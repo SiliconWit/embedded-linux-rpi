@@ -927,20 +927,196 @@ make siliconwit_rpi0w2_defconfig
 <InArticleAd />
 
 
-<CardGrid>
-  <Card title="Exercise 1: Add a Web Dashboard" icon="pencil">
-    Enable the `lighttpd` web server package in Buildroot. Create a simple HTML page in your filesystem overlay at `/var/www/index.html` that displays "Sensor Dashboard." Write a CGI script in `/var/www/cgi-bin/data.sh` that reads the sensor log CSV and returns the last 10 readings as JSON. Verify you can access the dashboard from a browser on the same network.
-  </Card>
-  <Card title="Exercise 2: Minimize Image Size" icon="pencil">
-    Start with your working image and reduce its size as much as possible. Disable dropbear (no SSH). Use musl instead of glibc (it is much smaller). Run `make graph-size` and identify the largest components. Strip all binaries with `BR2_STRIP_strip=y`. Use `BR2_OPTIMIZE_S=y` for size-optimized compilation. Target: get the root filesystem under 8 MB.
-  </Card>
-  <Card title="Exercise 3: Add the Kernel Module" icon="pencil">
-    Create a second custom Buildroot package called `mydevice-driver` that builds the kernel module you wrote in the kernel module lesson. Use `$(LINUX_DIR)` in your `.mk` file as the KERNELDIR. Install the `.ko` file to `/lib/modules/$(LINUX_VERSION_PROBED)/extra/`. Add an init script that runs `insmod` at boot. Verify with `lsmod` after booting the image.
-  </Card>
-  <Card title="Exercise 4: Dual Partition OTA Updates" icon="pencil">
-    Modify the SD card partition layout to have two root partitions (A and B). Write a shell script that downloads a new `rootfs.ext4` image, writes it to the inactive partition, updates the boot configuration to point to the new partition, and reboots. This is a basic over-the-air update mechanism. Test by making a visible change (such as the hostname) and performing an update.
-  </Card>
-</CardGrid>
+The exercises use this lesson's image: a read-only ext4 root, tmpfs for `/tmp`, `/var/log` and `/var/run`, a sensor program that writes one CSV line every 10 s, and a card image of a 32 MB boot partition and a 64 MB root partition.
+
+### Exercise 1: The size of the root filesystem
+
+A batch of machine monitors will boot from small 1 GB industrial cards, and the root filesystem should hold under 8 MB of files, so that an update over a slow link stays short. `make graph-size` lists what is in your image now.
+
+```text title="Exercise 1: what fills the root filesystem"
+ ┌────────┬───────┬──────┬───┬┬┐
+ │ glibc  │modules│ wifi │etc│││ before
+ └────────┴───────┴──────┴───┴┴┘
+ ┌──┬┬──┬┐
+ │  ││  ││ after
+ └──┴┴──┴┘
+```
+
+**Given:** in MB
+- glibc 7.6 (musl would be 0.8)
+- kernel modules 6.2 (0.6 after you build in the few drivers you need and remove the rest)
+- Wi-Fi firmware in `/lib/firmware` 4.8 (this monitor reports over a serial line, with no Wi-Fi)
+- `/etc`, `/usr/share` and other files 2.4
+- BusyBox 0.9, dropbear 0.4, i2c-tools 0.2, sensor-monitor 0.1
+
+**Find:** the size now, and the size after the four changes: musl, fewer modules, no Wi-Fi firmware, no dropbear.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Now.** $7.6 + 6.2 + 4.8 + 2.4 + 0.9 + 0.4 + 0.2 + 0.1 = 22.6$ MB. ✅
+
+2. **musl.** Saves $7.6 - 0.8 = 6.8$ MB. ✅
+
+3. **Modules.** Saves $6.2 - 0.6 = 5.6$ MB. ✅
+
+4. **Wi-Fi firmware and dropbear.** Save $4.8 + 0.4 = 5.2$ MB. ✅
+
+5. **After.** $22.6 - 6.8 - 5.6 - 5.2 = 5.0$ MB, under 8 MB. Your own program is 0.1 MB of it. ✅
+
+6. **The configuration.**
+
+   ```text
+   BR2_TOOLCHAIN_BUILDROOT_MUSL=y
+   # BR2_PACKAGE_DROPBEAR is not set
+   # BR2_PACKAGE_RPI_WIFI_FIRMWARE is not set
+   BR2_STRIP_strip=y
+   BR2_OPTIMIZE_S=y
+   ```
+   A change of C library rebuilds everything: run `make clean all`. ✅
+
+7. **Answer and check.** <span data-check="22.6" data-unit="MB" data-label="Size now" /> <span data-check="5.0" data-unit="MB" data-label="Size after the changes" /> Without dropbear and Wi-Fi there is no remote login: plan how a technician reaches a monitor in the field, for example a serial console in the cabinet, before you remove them. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: How long the log fits in RAM
+
+The read-only image keeps the sensor CSV in `/var/log`, a tmpfs in RAM. A tmpfs with no size limit may grow to half the RAM, and the log grows for as long as the device runs. You want a limit and a warning before the log is full.
+
+**Given:**
+- One line: `1709125200,23.45,1013.25,45.67` plus a newline
+- One line every 10 s
+- Planned limit: `size=8M` (8 MiB) on `/var/log`
+
+**Find:** the bytes of one line, the bytes a day, and the days until 8 MiB is full.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **One line.** 30 characters and a newline: 31 bytes. ✅
+
+2. **A day.** $86{,}400 / 10 \times 31 = 267{,}840$ bytes. ✅
+
+3. **Days to full.** $8 \times 1{,}048{,}576 / 267{,}840 = 31.3$ days. ✅
+
+4. **The fstab line.**
+
+   ```text
+   tmpfs  /var/log  tmpfs  nosuid,nodev,size=8M  0  0
+   ```
+   When the tmpfs is full, the program's writes fail with "No space left on device", and nothing else in RAM is touched. ✅
+
+5. **Answer and check.** <span data-check="31" data-unit="bytes" data-tol="0.5" data-label="One line" /> <span data-check="267840" data-unit="bytes" data-label="Bytes a day" /> <span data-check="31.3" data-unit="days" data-label="Days until 8 MiB is full" /> A record in RAM is also lost at every power cut. A log that must last goes to a data partition, as in the next exercise. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Log rotation on a data partition
+
+A machine monitor logs 8 channels at 10 lines a second to a third partition, `/data`, on an 8 GB card. `logrotate` starts a new file each day, compresses the old ones, and keeps 30 days.
+
+```text title="Exercise 3: the files on /data"
+ today.csv      ████████████  76 MB
+ day-1.csv.gz   ██            15 MB
+ ...            (29 files)
+ day-29.csv.gz  ██            15 MB
+```
+
+**Given:**
+- One line: 88 bytes; 10 lines a second
+- gzip makes these files 5 times smaller
+- Keep the file of today and 29 compressed files
+- Card 7,948,206,080 bytes; boot 32 MiB and root 64 MiB after a 1 MiB gap; `/data` takes the rest
+
+**Find:** the bytes a day, the space the logs take when the 30 days are full, the size of `/data`, and the days the card would hold with no rotation at all.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **A day.** $88 \times 10 \times 86{,}400 = 76{,}032{,}000$ bytes, 76.0 MB. ✅
+
+2. **Steady state.** One raw day and 29 compressed: $76.0 + 29 \times 76.0 / 5 = 76.0 + 441.0 = 517.0$ MB. ✅
+
+3. **Size of /data.** $7{,}948{,}206{,}080 - 97 \times 1{,}048{,}576 = 7{,}846{,}494{,}208$ bytes, 7.85 GB. ✅
+
+4. **No rotation.** $7{,}846{,}494{,}208 / 76{,}032{,}000 = 103$ days, and then the logger stops. ✅
+
+5. **The rotation file.**
+
+   ```text
+   /data/monitor.csv {
+       daily
+       rotate 29
+       compress
+       missingok
+       copytruncate
+   }
+   ```
+   Run it from cron or a systemd timer once a day. ✅
+
+6. **Answer and check.** <span data-check="76.0" data-unit="MB" data-label="Bytes a day" /> <span data-check="517" data-unit="MB" data-label="Space when 30 days are kept" /> <span data-check="103" data-unit="days" data-label="Days with no rotation" /> The rotated logs use 7 percent of `/data`: the 30-day rule, not the card, sets the size. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Card life against the flush interval
+
+The monitor of the last exercise first called `fsync()` after each line. Each `fsync()` makes the card write far more than the line: a file system block, the journal of ext4, and a whole flash page inside the card. A ring in RAM with one flush a minute is proposed instead.
+
+```text title="Exercise 4: card life against flush interval"
+ life│                      ____
+     │               ____---
+     │         __---
+     │    __--
+     └──────────────────────── interval
+      0.1 s     10 s      300 s
+```
+
+**Given:**
+- Data: 76.0 MB a day (as before)
+- Each flush makes the card write 64 KiB more than the data
+- The card can take 500 full writes of its 8 GB: 4 TB in all, spread by its wear levelling
+
+**Find:** the flash written a day and the card life with a flush after each line (0.1 s) and with one flush a minute, and the data lost at a power cut with one flush a minute.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Flush each line.** 864,000 flushes a day: $76.0 \text{ MB} + 864{,}000 \times 65{,}536 = 56.7$ GB a day. Life: $4 \times 10^{12} / 56.7 \times 10^9 = 70.5$ days. ✅
+
+2. **Flush each minute.** 1,440 flushes: $76.0 + 1{,}440 \times 0.0655 = 76.0 + 94.4 = 170.4$ MB a day. Life: $4 \times 10^{12} / 170.4 \times 10^6 = 23{,}474$ days, about 64 years: other parts fail first. ✅
+
+3. **Data at risk.** Up to one minute: $60 \times 10 = 600$ lines, $600 \times 88 = 52{,}800$ bytes. ✅
+
+4. **The code.**
+
+   ```c
+   fputs(line, f);                 /* stdio buffers it in RAM */
+   if (now - last_flush >= 60) {
+       fflush(f);
+       fsync(fileno(f));
+       last_flush = now;
+   }
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="56.7" data-unit="GB" data-label="Flash written a day, flush each line" /> <span data-check="70.5" data-unit="days" data-label="Card life, flush each line" /> <span data-check="170.4" data-unit="MB" data-label="Flash written a day, flush each minute" /> <span data-check="52800" data-unit="bytes" data-label="Data at risk" /> The flushes, not the data, wore out the card. To keep the last minute too, add a hold-up supply that gives the program time for one last flush. ✅
+
+</Steps>
+
+</details>
 
 <EmbeddedLinuxRpiComments />
 
