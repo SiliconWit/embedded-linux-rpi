@@ -868,21 +868,220 @@ dmesg | grep -i "probe"
 <InArticleAd />
 
 
-<Card title="Exercise 1: Decompile and Explore" icon="rocket">
-Decompile the base DTB (`/boot/bcm2710-rpi-zero-2-w.dtb`) to DTS format. Find the `uart0` node and answer: What is the base address? What is the compatible string? What is its default status? Then find the node for the GPU mailbox and identify its interrupt number.
-</Card>
+The exercises use this lesson's device tree rules: `reg` gives where a device is, `compatible` picks its driver, `status = "okay"` turns it on, `brcm,function` picks the job of a pin, and an overlay changes the base tree through fragments and `__overrides__` parameters. Addresses in the base tree are written in hex.
 
-<Card title="Exercise 2: SPI Device Overlay" icon="rocket">
-Write a device tree overlay for an MCP3008 ADC connected to SPI0, chip select 0. The compatible string is `"microchip,mcp3008"`. The overlay should enable `spi0`, set the SPI clock to 1 MHz using `spi-max-frequency = <1000000>`, and place the device at `reg = <0>` (chip select 0). Compile it, load it, and verify the IIO device appears.
-</Card>
+### Exercise 1: From the tree's address to the processor's address
 
-<Card title="Exercise 3: Dual Sensor Overlay" icon="rocket">
-Modify the BME280 overlay to declare two sensors on the same I2C1 bus: one at 0x76 and one at 0x77. Add an `__overrides__` parameter called `second` that can enable or disable the second sensor. Verify both appear as separate IIO devices after loading.
-</Card>
+A developer of a machine monitor checks the I2C1 block of a board that does not answer, with `/proc/iomem` and a register dump. The base tree says `i2c@7e804000`, but that is the address the GPU side of the chip uses (the bus address). The `soc` node of the tree translates it for the ARM cores with its `ranges` property.
 
-<Card title="Exercise 4: Runtime Comparison" icon="rocket">
-Dump the runtime device tree (`dtc -I fs /proc/device-tree`) both before and after loading your BME280 overlay (use `dtoverlay` command for runtime loading without reboot: `sudo dtoverlay bme280-sensor`). Diff the two DTS outputs to see exactly what the overlay changed. Document every added or modified property.
-</Card>
+```text title="Exercise 1: one window, two addresses"
+ bus (GPU) side         ARM side
+ ┌────────────┐         ┌────────────┐
+ │ 0x7e000000 │────────►│ 0x3f000000 │
+ │ 16 MiB     │         │ 16 MiB     │
+ └────────────┘         └────────────┘
+```
+
+**Given:**
+- `ranges = <0x7e000000 0x3f000000 0x01000000>`: bus address, ARM address, size
+- I2C1: `reg = <0x7e804000 0x1000>`
+- GPIO: `reg = <0x7e200000 0xb4>`
+- SPI0: `reg = <0x7e204000 0x200>`
+
+**Find:** the ARM address of I2C1, of the last byte of the GPIO block, and of SPI0.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **The rule.** ARM address = bus address $-$ 0x7e000000 + 0x3f000000. Only the top byte changes: 0x7e becomes 0x3f. ✅
+
+2. **I2C1.** 0x7e804000 becomes 0x3f804000, which is 1,065,369,600. Its block ends at 0x3f804fff. ✅
+
+3. **Last GPIO byte.** The block starts at 0x3f200000 and is 0xb4 bytes long, so the last byte is 0x3f200000 + 0xb3 = 0x3f2000b3, which is 1,059,061,939. ✅
+
+4. **SPI0.** 0x3f204000, which is 1,059,078,144. ✅
+
+5. **Check on the board.**
+
+   ```sh
+   sudo grep -i -E "i2c|spi|gpio" /proc/iomem
+   # 3f200000-3f2000b3 : 3f200000.gpio gpio@7e200000
+   # 3f204000-3f2041ff : 3f204000.spi spi@7e204000
+   # 3f804000-3f804fff : 3f804000.i2c i2c@7e804000
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="1065369600" data-tol="0.5" data-label="ARM address of I2C1 (hex is fine)" /> <span data-check="1059061939" data-tol="0.5" data-label="Last byte of the GPIO block (hex is fine)" /> <span data-check="1059078144" data-tol="0.5" data-label="ARM address of SPI0 (hex is fine)" /> Every peripheral lies inside the 16 MiB window, which ends at 0x3fffffff. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: The pin functions of a light controller
+
+A camera inspection station flashes its light through PWM0 on GPIO18 and reports to the line controller through UART0 on GPIO14 and GPIO15. Each pin has a 3-bit function field in a GPFSEL register, and `brcm,function` writes that field. GPFSEL1 holds GPIO10 to GPIO19, with GPIO10 in bits 0 to 2.
+
+```text title="Exercise 2: three bits for each pin"
+ GPFSEL1  bit 29                      bit 0
+ ┌───┬───┬───┬───┬───┬───┬───┬───┬───┬───┐
+ │19 │18 │17 │16 │15 │14 │13 │12 │11 │10 │
+ └───┴───┴───┴───┴───┴───┴───┴───┴───┴───┘
+```
+
+**Given:**
+- Function codes: 0 input, 1 output, 4 ALT0, 5 ALT1, 6 ALT2, 7 ALT3, 3 ALT4, 2 ALT5
+- UART0 TXD0 and RXD0 are ALT0 of GPIO14 and GPIO15; PWM0 is ALT5 of GPIO18
+- All other pins of GPFSEL1 stay inputs
+
+**Find:** the bit position of the GPIO18 field, the GPFSEL1 value, and the `brcm,function` value for GPIO18.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Field positions.** GPIO $n$ starts at bit $3 \times (n - 10)$: GPIO14 at bit 12, GPIO15 at bit 15, GPIO18 at bit 24. ✅
+
+2. **Codes.** ALT0 is 4 (binary 100) for GPIO14 and GPIO15; ALT5 is 2 (binary 010) for GPIO18. ✅
+
+3. **Value.** $4 \times 2^{12} + 4 \times 2^{15} + 2 \times 2^{24} = 16{,}384 + 131{,}072 + 33{,}554{,}432 = 33{,}701{,}888$ = 0x02024000. ✅
+
+4. **The overlay fragment for GPIO18.**
+
+   ```dts
+   fragment@0 {
+       target = <&gpio>;
+       __overlay__ {
+           light_pwm_pins: light_pwm_pins {
+               brcm,pins = <18>;
+               brcm,function = <2>;  /* ALT5 = PWM0 */
+           };
+       };
+   };
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="24" data-tol="0.5" data-label="First bit of the GPIO18 field" /> <span data-check="33701888" data-tol="0.5" data-label="GPFSEL1 value (hex is fine)" /> <span data-check="2" data-tol="0.5" data-label="brcm,function for GPIO18" /> The ALT codes are not in order (ALT4 is 3, ALT5 is 2): take them from the table, never by counting. `pinctrl get 14,15,18` on the Pi shows the result. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: An MCP3008 on a 3.3 V supply
+
+A pump monitor reads four analog sensors through an MCP3008 ADC on SPI0, chip select 0, powered from the 3.3 V pin. The ADC is slower at a lower supply. The SPI driver divides the core clock by an even number, rounded up so the clock never exceeds `spi-max-frequency`.
+
+```text title="Exercise 3: wiring"
+ Pi Zero 2 W           MCP3008
+ GPIO11 SCLK ────────► CLK
+ GPIO10 MOSI ────────► DIN
+ GPIO9  MISO ◄──────── DOUT
+ GPIO8  CE0  ────────► CS
+ 3V3  ───────────────► VDD, VREF
+```
+
+**Given:**
+- MCP3008 clock limit: 3.6 MHz at 5 V, 1.35 MHz at 2.7 V; take a straight line between them
+- Core clock: 250 MHz; divider = core clock / requested clock, rounded up to the next even number
+- One reading is a transfer of 3 bytes (24 clocks)
+
+**Find:** the clock limit at 3.3 V, the divider and real clock for `spi-max-frequency = <1900000>`, and the time of one 24-clock transfer.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Limit at 3.3 V.** $1.35 + (3.3 - 2.7) / (5.0 - 2.7) \times (3.6 - 1.35) = 1.35 + 0.261 \times 2.25 = 1.94$ MHz. Ask for 1.9 MHz, a little below. ✅
+
+2. **Divider.** $250 / 1.9 = 131.6$, rounded up to 132, which is even. ✅
+
+3. **Real clock.** $250 / 132 = 1.894$ MHz, below the limit. ✅
+
+4. **Transfer time.** $24 / 1.894 \text{ MHz} = 12.67$ µs. ✅
+
+5. **The overlay.**
+
+   ```dts
+   fragment@0 {
+       target = <&spi0>;
+       __overlay__ {
+           #address-cells = <1>;
+           #size-cells = <0>;
+           status = "okay";
+           mcp3008: adc@0 {
+               compatible = "microchip,mcp3008";
+               reg = <0>;                       /* CE0 */
+               spi-max-frequency = <1900000>;
+               vref-supply = <&vdd_3v3_reg>;
+           };
+       };
+   };
+   ```
+   Disable the `spidev` node on CE0 in the same overlay, or the two drivers ask for the same chip select. ✅
+
+6. **Answer and check.** <span data-check="1.94" data-unit="MHz" data-label="Clock limit at 3.3 V" /> <span data-check="132" data-tol="0.5" data-label="Divider" /> <span data-check="1.894" data-unit="MHz" data-label="Real SPI clock" /> <span data-check="12.67" data-unit="µs" data-label="Time of one transfer" /> Asking for 3.6 MHz would give $250/70 = 3.57$ MHz, almost twice what the chip allows at 3.3 V, and the readings would be wrong without any error message. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Two sensors at 400 kHz
+
+A cold room has two BME280 sensors on I2C1, one at each end: one module answers at 0x76, the other has SDO tied to VCC. The room logger wants a faster bus with `dtparam=i2c_arm_baudrate=400000`. The I2C driver divides the core clock and rounds an odd divider up to the next even number.
+
+**Given:**
+- Core clock: 250 MHz
+- Requested bus clocks: 100,000 Hz and 400,000 Hz
+- Second module: SDO tied to VCC, address 0x77
+
+**Find:** the divider and the real clock for 400 kHz, the address of the second sensor, and an overlay with both sensors and a parameter that turns the second one on or off.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **100 kHz.** $250{,}000{,}000 / 100{,}000 = 2{,}500$, even: exactly 100 kHz. ✅
+
+2. **400 kHz.** $250{,}000{,}000 / 400{,}000 = 625$, odd, so 626: $250{,}000{,}000 / 626 = 399{,}361$ Hz. ✅
+
+3. **Second address.** SDO to VCC gives 0x77, which is 119. `i2cdetect -y 1` shows it at row 70, column 7. ✅
+
+4. **The overlay.**
+
+   ```dts
+   fragment@0 {
+       target = <&i2c1>;
+       __overlay__ {
+           #address-cells = <1>;
+           #size-cells = <0>;
+           status = "okay";
+           bme_a: bme280@76 {
+               compatible = "bosch,bme280";
+               reg = <0x76>;
+               status = "okay";
+           };
+           bme_b: bme280@77 {
+               compatible = "bosch,bme280";
+               reg = <0x77>;
+               status = "okay";
+           };
+       };
+   };
+   __overrides__ {
+       second = <&bme_b>,"status";
+   };
+   ```
+   `dtoverlay=bme280-pair,second=off` leaves the far sensor out. ✅
+
+5. **Answer and check.** <span data-check="626" data-tol="0.5" data-label="Divider for 400 kHz" /> <span data-check="399361" data-unit="Hz" data-label="Real bus clock" /> <span data-check="119" data-tol="0.5" data-label="Address of the second sensor (hex is fine)" /> Two IIO devices appear, `iio:device0` and `iio:device1`; read `name` in each to see which is which. ✅
+
+</Steps>
+
+</details>
 
 <EmbeddedLinuxRpiComments />
 
