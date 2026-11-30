@@ -756,23 +756,178 @@ The two files have different readers. The GPU firmware reads `config.txt` to set
 <InArticleAd />
 
 
-<CardGrid>
-  <Card title="Exercise 1: Extend the hello binary" icon="pencil">
-    Modify `hello_linux.c` to also read and display `/proc/device-tree/model` (which contains the board name string). Cross-compile it, copy it to the SD card, and verify the output on boot. Hint: the file contains a plain string, not key-value pairs.
-  </Card>
+The exercises use this lesson's facts: the boot runs in four stages (GPU firmware, `start.elf`, kernel, init), the card has a FAT32 boot partition from 1 MiB to 128 MiB and an ext4 root partition after it, one sector is 512 bytes, and the serial console sends 10 bits (start, 8 data, stop) for each character.
 
-  <Card title="Exercise 2: Add a second program" icon="pencil">
-    Write a second C program called `countdown.c` that prints a countdown from 10 to 1 (one number per second, using the `sleep()` function) and then prints "Liftoff!". Cross-compile it, add it to the rootfs, and modify `/etc/init.d/rcS` to run it after `hello_linux`. Observe the output on the serial console.
-  </Card>
+### Exercise 1: The boot budget of a line monitor
 
-  <Card title="Exercise 3: Explore the boot partition" icon="pencil">
-    After booting into your minimal Linux, mount the boot partition from the running Pi: `mount /dev/mmcblk0p1 /tmp`. Then use `ls` and `cat` to examine `config.txt` and `cmdline.txt` from within the Pi. Compare what you see with the files you created on your host machine.
-  </Card>
+A machine monitor on a bottling line runs on a Pi Zero 2 W. After a power dip the line starts again in 6 s, and the monitor must be logging by then, or the first bottles are not counted. The card was made with a `config.txt` that has no `boot_delay=0` line. You timed each stage on the serial console and on the green LED.
 
-  <Card title="Exercise 4: Measure boot time" icon="pencil">
-    Add `printk.time=1` to `cmdline.txt` (on the same line, separated by a space). Reboot and look at the timestamps in the kernel log. Record the timestamp of the last kernel message before "Mounting virtual filesystems" appears. This is roughly your kernel boot time. Write down this number. You will compare it with the boot time of the smaller kernel you build next.
-  </Card>
-</CardGrid>
+```text title="Exercise 1: the boot stages in time"
+ power on                          logging
+ │                                       │
+ ├─ROM─┼─start.elf─┼delay┼─kernel─┼─init─┤
+```
+
+**Given:**
+- GPU ROM and `bootcode.bin`: 0.42 s; `start.elf` (reads `config.txt`, loads the kernel and the device tree): 1.96 s
+- Default boot delay: 1.00 s
+- Kernel, from its start to "Run /sbin/init": 2.11 s
+- Init scripts and the logger start: 0.74 s
+- The monitor must log within 6 s of power-on
+
+**Find:** the time from power-on to logging with the default delay and with `boot_delay=0`, the margin to 6 s, and the largest stage.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Add the stages.** $0.42 + 1.96 + 1.00 + 2.11 + 0.74 = 6.23$ s. The monitor starts 0.23 s too late, and the first bottles are lost. ✅
+
+2. **Remove the delay.** The delay belongs to the firmware, so the line goes in `config.txt`, not in `cmdline.txt`:
+
+   ```ini
+   boot_delay=0
+   ```
+   Now $6.23 - 1.00 = 5.23$ s. ✅
+
+3. **Margin.** $6.00 - 5.23 = 0.77$ s. ✅
+
+4. **Largest stage.** The kernel, 2.11 s, is $2.11 / 5.23 = 40.3$ percent of the boot. The firmware stages together are $0.42 + 1.96 = 2.38$ s, but you cannot change the ROM, and `start.elf` mostly waits for the card. The kernel is where a smaller configuration saves time. ✅
+
+5. **Answer and check.** <span data-check="6.23" data-unit="s" data-label="Boot time with the default delay" /> <span data-check="5.23" data-unit="s" data-label="Boot time with boot_delay=0" /> <span data-check="0.77" data-unit="s" data-label="Margin to 6 s" /> A margin of under 1 s is thin: a slower card or a longer log line can use it. Measure again on the slowest card you will buy. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Where the partitions start
+
+An edge logger checks its card before it writes: a start-up script reads where partition 2 begins and stops with an error if the card was made with other commands. The card was made with this lesson's `parted` lines. Linux reports partition positions in 512-byte sectors, in `/sys/block/mmcblk0/mmcblk0p2/start`.
+
+```text title="Exercise 2: the card, not to scale"
+ ┌──┬──────┬──────────────────────────────┐
+ │  │ BOOT │ rootfs (ext4)                │
+ │  │ FAT32│                              │
+ └──┴──────┴──────────────────────────────┘
+ 0  1 MiB  128 MiB                     end
+```
+
+**Given:**
+- Card size: 15,931,539,456 bytes; one sector is 512 bytes
+- `mkpart primary fat32 1MiB 128MiB` and `mkpart primary ext4 128MiB 100%`
+
+**Find:** the first sector of partition 1 and of partition 2, the size of partition 1 in MiB, the size of partition 2 in GiB, and the share of the card the boot partition uses.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Sectors on the card.** $15{,}931{,}539{,}456 / 512 = 31{,}116{,}288$ sectors (14.84 GiB, the "14.8 GiB" of the boot log). ✅
+
+2. **Start of partition 1.** 1 MiB is $1{,}048{,}576 / 512 = 2{,}048$ sectors, 0x800. ✅
+
+3. **Start of partition 2.** 128 MiB is $128 \times 2{,}048 = 262{,}144$ sectors, 0x40000. ✅
+
+4. **Size of partition 1.** $262{,}144 - 2{,}048 = 260{,}096$ sectors $= 127$ MiB. ✅
+
+5. **Size of partition 2.** $31{,}116{,}288 - 262{,}144 = 30{,}854{,}144$ sectors $= 15{,}797{,}321{,}728$ bytes $= 14.71$ GiB. ✅
+
+6. **Share of the boot partition.** $260{,}096 / 31{,}116{,}288 = 0.84$ percent. ✅
+
+7. **The check in the script.**
+
+   ```sh
+   start=$(cat /sys/block/mmcblk0/mmcblk0p2/start)
+   [ "$start" -eq 262144 ] || { echo "unexpected card layout"; exit 1; }
+   ```
+   ✅
+
+8. **Answer and check.** <span data-check="2048" data-tol="0.5" data-label="First sector of partition 1 (hex is fine)" /> <span data-check="262144" data-tol="0.5" data-label="First sector of partition 2 (hex is fine)" /> <span data-check="127" data-unit="MiB" data-tol="0.5" data-label="Size of partition 1" /> <span data-check="14.71" data-unit="GiB" data-label="Size of partition 2" /> <span data-check="0.84" data-unit="%" data-tol="0.01" data-label="Share of the boot partition" /> Both starts are whole multiples of 1 MiB, which keeps each partition aligned with the erase blocks of the card. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A console that prints garbage
+
+This lesson gives the serial console to the PL011 UART with `dtoverlay=miniuart-bt`. The other UART of the chip, the mini UART, takes its clock from the core clock of the chip. Check what happens to a console on the mini UART if that clock changes after Linux has set the divisor. On this board the core clock can run at 250 MHz or at 400 MHz.
+
+```text title="Exercise 3: the letter A on the wire"
+ idle  start  1 0 0 0 0 0 1 0  stop
+ ────┐      ┌─┐           ┌─┐  ┌────
+     └──────┘ └───────────┘ └──┘
+```
+
+**Given:**
+- Mini UART: baud $= f_{core} / (8 \times (\text{reg} + 1))$; Linux set reg for 115,200 baud with $f_{core}$ = 250 MHz
+- PL011: baud $= f_{uart} / (16 \times (\text{IBRD} + \text{FBRD}/64))$ with a fixed $f_{uart}$ = 48 MHz
+- A receiver reads each bit at its middle; the stop bit is read 9.5 bits after the start edge, so the two clocks may differ by about $0.5 / 9.5 = 5.3$ percent
+
+**Find:** the mini UART register value, its baud rate and error at 250 MHz and at 400 MHz, and the PL011 values IBRD and FBRD with their error.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Mini UART register.** $250 \times 10^6 / (8 \times 115{,}200) = 271.3$, so reg + 1 = 271 and reg = 270 (0x10E). ✅
+
+2. **Baud at 250 MHz.** $250 \times 10^6 / (8 \times 271) = 115{,}314$ baud, 0.10 percent fast. Good. ✅
+
+3. **Baud at 400 MHz.** The register stays 270: $400 \times 10^6 / (8 \times 271) = 184{,}502$ baud, 60.2 percent fast, far beyond 5.3 percent. The receiver reads its bit 1 where the sender is already at bit 2, and an "A" (0x41) arrives as 0xE8. ✅
+
+4. **PL011 divisor.** $48 \times 10^6 / (16 \times 115{,}200) = 26.042$. IBRD = 26 (0x1A), and FBRD = $0.042 \times 64 = 2.7$, rounded to 3. ✅
+
+5. **PL011 error.** $48 \times 10^6 / (16 \times (26 + 3/64)) = 115{,}177$ baud, 0.02 percent slow. Its clock does not depend on the core clock. ✅
+
+6. **Answer and check.** <span data-check="270" data-tol="0.5" data-label="Mini UART register (hex is fine)" /> <span data-check="0.10" data-unit="%" data-tol="0.02" data-label="Error at 250 MHz" /> <span data-check="184502" data-unit="baud" data-label="Baud at 400 MHz" /> <span data-check="26" data-tol="0.5" data-label="IBRD (hex is fine)" /> <span data-check="3" data-tol="0.5" data-label="FBRD" /> This is why `enable_uart=1` makes the firmware hold the core clock still when the mini UART is the console, and why this lesson moves the console to the PL011. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Memory for a camera inspection station
+
+The same board will run a camera inspection program. The camera needs more memory for the GPU, so `config.txt` will say `gpu_mem=128` in place of `gpu_mem=16`. Check that the inspection program still fits.
+
+**Given:**
+- RAM 512 MiB, shared between the GPU and Linux
+- With `gpu_mem=16` the boot log shows `Memory: 440560K/507904K available`
+- The memory the kernel keeps for itself (the difference in that line) stays the same
+- The inspection program needs 210 MiB; the system services need 60 MiB
+
+**Find:** the memory Linux gets and the memory available with `gpu_mem=128`, the share of the available memory that is lost, and the memory left after the programs.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Check the log.** $512 - 16 = 496$ MiB $= 496 \times 1{,}024 = 507{,}904$ kB, the second number of the log line. The kernel keeps $507{,}904 - 440{,}560 = 67{,}344$ kB. ✅
+
+2. **Linux with gpu_mem=128.** $512 - 128 = 384$ MiB $= 393{,}216$ kB. ✅
+
+3. **Available.** $393{,}216 - 67{,}344 = 325{,}872$ kB $= 318.2$ MiB. ✅
+
+4. **Share lost.** $(440{,}560 - 325{,}872) / 440{,}560 = 26.0$ percent. ✅
+
+5. **Left after the programs.** $318.2 - 210 - 60 = 48.2$ MiB. It fits, with little room for the page cache that reads of the card use. ✅
+
+6. **Check on the board.**
+
+   ```sh
+   vcgencmd get_mem gpu        # gpu=128M
+   grep MemTotal /proc/meminfo # about 325872 kB
+   ```
+   ✅
+
+7. **Answer and check.** <span data-check="393216" data-unit="kB" data-tol="0.5" data-label="Memory Linux gets" /> <span data-check="325872" data-unit="kB" data-label="Memory available" /> <span data-check="26.0" data-unit="%" data-label="Share lost" /> <span data-check="48.2" data-unit="MiB" data-label="Memory left after the programs" /> Every megabyte given to the GPU is a megabyte Linux never sees; give the GPU only what the camera needs. ✅
+
+</Steps>
+
+</details>
 
 <EmbeddedLinuxRpiComments />
 
