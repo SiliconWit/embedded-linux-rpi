@@ -630,23 +630,177 @@ Embedded Linux teams keep the defconfig in version control and rebuild from it o
 <InArticleAd />
 
 
-<CardGrid>
-  <Card title="Exercise 1: Measure the difference" icon="pencil">
-    Boot with the stock kernel (the `.stock` backup you made) and record the time to reach init. Then boot with your custom kernel and record the same measurement. Calculate the percentage improvement. Document which disabled subsystems had the largest impact (hint: look at the timestamps around driver initialization in the stock kernel's dmesg output).
-  </Card>
+The exercises use this lesson's tools: the timestamp of "Run /sbin/init" is the kernel boot time, the firmware time before the kernel is not in it, a driver can be built in (y), a module (m) or left out (n), and `cmdline.txt` holds the kernel parameters. The serial console sends 10 bits for each character.
 
-  <Card title="Exercise 2: Find the smallest working kernel" icon="pencil">
-    Starting from your current configuration, try disabling additional subsystems one at a time. After each change, rebuild and boot. Find the absolute minimum configuration that still boots to a shell and runs `hello_linux`. Document each change and whether it broke the boot. This exercise teaches you which options are truly required.
-  </Card>
+### Exercise 1: Stock against custom kernel
 
-  <Card title="Exercise 3: Build an uncompressed kernel" icon="pencil">
-    Build the kernel as `Image` (uncompressed) instead of `Image.gz`. Copy it to the boot partition as `kernel8.img`. Compare the file size and the boot time to the compressed version. Is the decompression overhead significant on the Cortex-A53? At what point would you choose one over the other?
-  </Card>
+A machine monitor on a conveyor must be running within 4 s of a power cycle, the target of this lesson. You boot the same card twice, once with the stock kernel and once with your stripped kernel, and read the timestamps.
 
-  <Card title="Exercise 4: Explore Kconfig dependencies" icon="pencil">
-    In menuconfig, search for `CONFIG_EXT4_FS` and note its dependencies. Then search for `CONFIG_MMC_BCM2835` and trace its dependency chain. Draw a dependency tree showing which options must be enabled for these two to work. This exercise helps you understand why some options cannot be disabled even when you press N.
-  </Card>
-</CardGrid>
+```text title="Exercise 1: two boots, same card"
+ stock  ├─fw─┼──────kernel──────┼init┤
+ custom ├─fw─┼─kernel─┼init┤
+        0 s                    4 s
+```
+
+**Given:**
+- Firmware, from power-on to the kernel start: 1.62 s (the same for both)
+- "Run /sbin/init": at 5.31 s with the stock kernel, at 1.87 s with yours
+- Init to the running monitor: 0.24 s
+- Target: 4 s from power-on
+
+**Find:** the total time for each kernel, the share of the kernel time you saved, and the margin to the target.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Stock total.** $1.62 + 5.31 + 0.24 = 7.17$ s. ✅
+
+2. **Custom total.** $1.62 + 1.87 + 0.24 = 3.73$ s. ✅
+
+3. **Kernel time saved.** $(5.31 - 1.87) / 5.31 = 3.44 / 5.31 = 64.8$ percent. The whole boot is $7.17 / 3.73 = 1.92$ times faster: the firmware time did not change. ✅
+
+4. **Margin.** $4.00 - 3.73 = 0.27$ s. ✅
+
+5. **Answer and check.** <span data-check="7.17" data-unit="s" data-label="Total with the stock kernel" /> <span data-check="3.73" data-unit="s" data-label="Total with your kernel" /> <span data-check="64.8" data-unit="%" data-label="Kernel time saved" /> <span data-check="0.27" data-unit="s" data-tol="0.01" data-label="Margin to 4 s" /> The firmware is now 43 percent of the boot. The kernel numbers come from `dmesg`; the firmware time needs a stopwatch or the LED, because the kernel cannot see it. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: The cost of a talkative console
+
+While you look for slow drivers, the gateway boots with `loglevel=8 initcall_debug` on the command line, and the boot gets slower. During the boot the kernel writes each message to the serial console itself and waits for the UART to send it.
+
+**Given:**
+- 1,180 kernel lines during the boot, 64 characters each on average, plus CR and LF
+- Console: 115,200 baud, 10 bits for each character
+- With `quiet loglevel=3`: 9 lines reach the console
+- The USB-serial adapter also works at 921,600 baud
+
+**Find:** the time the console takes at 115,200 baud, with `quiet loglevel=3`, and with all lines at 921,600 baud.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Bits to send.** $1{,}180 \times (64 + 2) \times 10 = 778{,}800$ bits. ✅
+
+2. **At 115,200 baud.** $778{,}800 / 115{,}200 = 6.76$ s. This alone is longer than the whole boot target. ✅
+
+3. **Quiet.** $9 \times 66 \times 10 / 115{,}200 = 0.052$ s. ✅
+
+4. **Faster console.** $778{,}800 / 921{,}600 = 0.845$ s. ✅
+
+5. **The command lines.**
+
+   ```text
+   # while you measure
+   console=serial0,921600 ... printk.time=1 initcall_debug
+   # in the product
+   console=serial0,115200 ... quiet loglevel=3
+   ```
+   The terminal must use the same rate: `picocom -b 921600 /dev/ttyUSB0`. ✅
+
+6. **Answer and check.** <span data-check="6.76" data-unit="s" data-label="Console time at 115200 baud" /> <span data-check="0.052" data-unit="s" data-label="Console time with quiet" /> <span data-check="0.845" data-unit="s" data-label="Console time at 921600 baud" /> Every boot time you measure with a verbose console includes the console itself: measure the product with the product's command line. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Image or Image.gz
+
+An HMI panel for a packing machine uses your kernel. The firmware reads the kernel file from the card and unpacks `Image.gz` into RAM. Which file loads faster depends on how fast the card is read.
+
+```text title="Exercise 3: load time against card speed"
+ time │╲ Image
+      │ ╲
+      │  ╲____ Image.gz
+      │       ╲____
+      └──────────────── read speed
+```
+
+**Given:**
+- `Image`: 21.4 MB; `Image.gz`: 8.2 MB
+- The firmware unpacks at 60 MB/s of output
+- The card is read at 20 MB/s; a faster card in a later batch reads at 40 MB/s
+
+**Find:** the load time of each file at 20 MB/s and at 40 MB/s, and the read speed at which the two are equal.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **At 20 MB/s.** `Image`: $21.4 / 20 = 1.070$ s. `Image.gz`: $8.2 / 20 + 21.4 / 60 = 0.410 + 0.357 = 0.767$ s. The compressed file wins by 0.30 s. ✅
+
+2. **At 40 MB/s.** `Image`: $21.4 / 40 = 0.535$ s. `Image.gz`: $0.205 + 0.357 = 0.562$ s. Now the uncompressed file wins, by 0.03 s. ✅
+
+3. **Equal time.** $21.4 / v = 8.2 / v + 21.4 / 60$, so $v = 13.2 / 0.357 = 37.0$ MB/s. ✅
+
+4. **The choice.** Below 37 MB/s, use `Image.gz`. Above it the gain is a few tens of milliseconds, and the larger file needs 13 MB more on the boot partition. Keep `Image.gz` unless the card is much faster. ✅
+
+5. **Answer and check.** <span data-check="0.767" data-unit="s" data-label="Image.gz at 20 MB/s" /> <span data-check="1.070" data-unit="s" data-label="Image at 20 MB/s" /> <span data-check="37.0" data-unit="MB/s" data-label="Read speed for equal time" /> Measure the read speed of your card (`dd if=/dev/mmcblk0 of=/dev/null bs=4M count=50`) before you choose. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Five slow drivers
+
+An edge logger reads sensors over I2C and logs to the card. It uses Wi-Fi only when a technician connects to it, and it has no camera, sound or Bluetooth. You boot it once with `initcall_debug` and sort the "initcall ... returned 0 after N usecs" lines.
+
+```text title="Exercise 4: the slowest initcalls"
+ bcm2835_mmc   │████████████████ 412
+ brcmfmac      │███████████ 286
+ bcm2835_v4l2  │████████ 198
+ snd_bcm2835   │██████ 154
+ hci_uart      │█████ 121
+ i2c_bcm2835   │ 3
+```
+
+**Given:** start times at boot, in ms
+- `bcm2835_mmc` (SD card): 412
+- `brcmfmac` (Wi-Fi): 286
+- `bcm2835_v4l2` (camera): 198
+- `snd_bcm2835` (sound): 154
+- `hci_uart` (Bluetooth): 121
+- `i2c_bcm2835` (I2C): 3
+
+**Find:** y, m or n for each driver, and the boot time saved.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Needed to boot: y.** The SD card driver must be built in, or the kernel cannot read the root filesystem. The I2C driver costs 3 ms and the logger needs it at once: y. ✅
+
+2. **Needed sometimes: m.** Wi-Fi as a module is loaded after the logger runs, when a technician needs it. Its 286 ms leave the boot. ✅
+
+3. **Never needed: n.** Camera, sound and Bluetooth: $198 + 154 + 121 = 473$ ms. ✅
+
+4. **Saved.** $286 + 473 = 759$ ms. ✅
+
+5. **The configuration.**
+
+   ```text
+   CONFIG_MMC_BCM2835=y
+   CONFIG_I2C_BCM2835=y
+   CONFIG_BRCMFMAC=m
+   # CONFIG_VIDEO_BCM2835 is not set
+   # CONFIG_SND_BCM2835 is not set
+   # CONFIG_BT is not set
+   ```
+   Load Wi-Fi later with `modprobe brcmfmac` in a service that starts after the logger. Run `make olddefconfig` and check with `grep` that the lines are still there. ✅
+
+6. **Answer and check.** <span data-check="759" data-unit="ms" data-label="Boot time saved" /> The slowest driver, the SD card at 412 ms, stays: the largest number is not always the one you can remove. ✅
+
+</Steps>
+
+</details>
 
 <EmbeddedLinuxRpiComments />
 
