@@ -1364,21 +1364,203 @@ The userspace GPIO, I2C and SPI code in this lesson is already an instrument; po
 <InArticleAd />
 
 
-<Card title="Exercise 1: Multi-Line GPIO" icon="rocket">
-Modify the blink program to control three LEDs on GPIO27, GPIO22, and GPIO23 in a sequential pattern (one lights up after the other, like a running light). Use `gpiod_chip_get_lines()` to request all three lines in a single call with a `struct gpiod_line_bulk`. Toggle them in sequence with 200 ms spacing.
-</Card>
+The exercises use this lesson's device files: libgpiod events with kernel timestamps on `/dev/gpiochip0`, `/dev/i2c-1` with the BME280 at 0x76, and `/dev/spidev0.0`. One I2C byte takes 9 clocks (8 bits and the acknowledge), and one SPI clock moves one bit in each direction.
 
-<Card title="Exercise 2: Double-Press Detection" icon="rocket">
-Extend the doorbell monitor to distinguish between a single press and a double press (two presses within 500 ms). On a single press, toggle the LED normally. On a double press, flash the LED three times rapidly and log a "DOUBLE" event type in the CSV. Hint: after detecting the first falling edge, wait up to 500 ms for a second edge using `gpiod_line_event_wait()` with a short timeout.
-</Card>
+### Exercise 1: Counting bottles with libgpiod
 
-<Card title="Exercise 3: I2C Bus Scanner" icon="rocket">
-Write a C program that replicates `i2cdetect`: scan all 112 valid I2C addresses (0x08 to 0x77) on `/dev/i2c-1` by attempting to read one byte from each address. Print a grid showing which addresses respond with an ACK. Compare your output to `i2cdetect -y 1` to verify correctness.
-</Card>
+A bottling line passes a sensor at 6 bottles a second. The doorbell program, changed to count, logs each falling edge on GPIO17. Its debounce waits 200 ms after an edge and throws away the edges of that time. The count at the end of a shift is far too low. The kernel keeps up to 16 events for a line until the program reads them.
 
-<Card title="Exercise 4: SPI Sensor Integration" icon="rocket">
-Connect an MCP3008 ADC to SPI0 and write a C program that reads analog channel 0 using the spidev interface. The MCP3008 protocol requires a 3-byte SPI transaction: send `0x01` (start bit), `0x80` (single-ended, channel 0), `0x00` (don't care), then the 10-bit result is in the lower bits of the last two received bytes. Display the raw ADC value (0 to 1023) and the corresponding voltage (assuming 3.3V reference).
-</Card>
+```text title="Exercise 1: bottles and the debounce window"
+ sensor ──┐  ┌──┐  ┌──┐  ┌──┐  ┌──
+          └──┘  └──┘  └──┘  └──┘
+ window   ├──200 ms──┤  ├──200 ms──┤
+```
+
+**Given:**
+- 6 bottles a second, evenly spaced
+- Debounce: 200 ms of discarded edges after each counted edge
+- Option A: a mechanical lever switch, 4 falling edges for each bottle (1 real, 3 bounces within 4 ms)
+- Option B: an inductive proximity sensor, 1 clean falling edge for each bottle
+- Now and then the program stops for 2 s while it writes its log file
+
+**Find:** the time between bottles, the share of bottles lost with the 200 ms window, the events that arrive during a 2 s stop with each sensor, and the longest stop the lever switch survives.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Spacing.** $1{,}000 / 6 = 166.7$ ms between bottles. ✅
+
+2. **Bottles lost.** Bottle 2 arrives 166.7 ms after bottle 1, inside the window, and is discarded. Bottle 3 at 333.3 ms is counted, and so on: every second bottle is lost, 50 percent. A 200 ms window allows at most 5 bottles a second. ✅
+
+3. **A window that fits.** It must be longer than the bounce (4 ms) and shorter than the spacing (166.7 ms): 20 ms. Better, compare the kernel timestamps of two events instead of sleeping:
+
+   ```c
+   uint64_t t = event.ts.tv_sec * 1000000000ull + event.ts.tv_nsec;
+   if (t - last_ns > 20000000ull) {       /* 20 ms */
+       count++;
+       last_ns = t;
+   }
+   ```
+   ✅
+
+4. **Events during a 2 s stop.** Lever: $6 \times 2 \times 4 = 48$ events, three times the 16 the kernel keeps: events are lost. Proximity sensor: $6 \times 2 = 12$, fits. ✅
+
+5. **Longest stop with the lever.** $16 / (6 \times 4) = 0.67$ s. Write the log from a second thread, or use the proximity sensor. ✅
+
+6. **Answer and check.** <span data-check="166.7" data-unit="ms" data-label="Time between bottles" /> <span data-check="50" data-unit="%" data-tol="0.5" data-label="Bottles lost with the 200 ms window" /> <span data-check="48" data-tol="0.5" data-label="Events in a 2 s stop, lever switch" /> <span data-check="12" data-tol="0.5" data-label="Events in a 2 s stop, proximity sensor" /> <span data-check="0.67" data-unit="s" data-label="Longest stop with the lever switch" /> The timestamp comes from the kernel at the edge, so the count stays right even when the program wakes late. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: A fast pressure reading from the BME280
+
+A paint booth must keep a small overpressure, and an open door makes the pressure fall within a second. The lesson's BME280 settings give one reading a second. You set the sensor for fast, smooth pressure: temperature oversampling x2, pressure x16, humidity x1, the IIR filter at 4, normal mode with 0.5 ms standby. Then you read the 8 data bytes from 0xF7 in one burst.
+
+```text title="Exercise 2: one burst read on the bus"
+ ┌─┬────────┬────┬──┬────────┬────────┬─┐
+ │S│ 0x76 W │0xF7│Sr│ 0x76 R │8 bytes │P│
+ └─┴────────┴────┴──┴────────┴────────┴─┘
+```
+
+**Given:**
+- `ctrl_meas` (0xF4): bits 7 to 5 `osrs_t`, bits 4 to 2 `osrs_p`, bits 1 to 0 mode; codes 001 = x1, 010 = x2, 101 = x16; normal mode = 11
+- `config` (0xF5): bits 7 to 5 standby (000 = 0.5 ms), bits 4 to 2 filter (010 = 4), bit 0 = 0
+- Longest measurement time, in ms: $1.25 + 2.3\,T + (2.3\,P + 0.575) + (2.3\,H + 0.575)$, with the oversampling numbers $T$, $P$, $H$
+- Burst read: start, address byte, register byte, repeated start, address byte, 8 data bytes, stop; count 1 clock each for S, Sr and P
+
+**Find:** the values of `ctrl_meas` and `config`, the measurement time, the readings a second, and the time of one burst read at 100 kHz and at 400 kHz.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **ctrl_meas.** 010 101 11 in binary = 0x57 = 87. ✅
+
+2. **config.** 000 010 0 0 in binary = 0x08 = 8. ✅
+
+3. **Measurement time.** $1.25 + 2.3 \times 2 + (2.3 \times 16 + 0.575) + (2.3 + 0.575) = 46.1$ ms. ✅
+
+4. **Readings a second.** $1{,}000 / (46.1 + 0.5) = 21.5$ a second, enough to see a door open. ✅
+
+5. **Burst read.** $9 + 9 + 9 + 8 \times 9 + 3 = 102$ clocks: 1.02 ms at 100 kHz, 0.255 ms at 400 kHz (399,361 Hz on this board). Either is short against 46.6 ms. ✅
+
+6. **The code.**
+
+   ```c
+   i2c_write_byte(REG_CTRL_HUM, 0x01);   /* write first: it applies at the next ctrl_meas write */
+   i2c_write_byte(REG_CONFIG,   0x08);
+   i2c_write_byte(REG_CTRL_MEAS, 0x57);
+   ```
+   ✅
+
+7. **Answer and check.** <span data-check="87" data-tol="0.5" data-label="ctrl_meas value (hex is fine)" /> <span data-check="8" data-tol="0.5" data-label="config value (hex is fine)" /> <span data-check="46.1" data-unit="ms" data-label="Measurement time" /> <span data-check="21.5" data-unit="per second" data-label="Readings a second" /> <span data-check="1.02" data-unit="ms" data-label="Burst read at 100 kHz" /> The sensor sets the rate, not the bus: a faster bus saves 0.8 ms of every 46.6 ms. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Pump current through an MCP3008
+
+A pump monitor measures motor current with a clamp-on current sensor whose output, 0 to 3.3 V, goes to channel 3 of an MCP3008 on `/dev/spidev0.0`. Each reading is one 3-byte transfer. The SPI clock is 1 MHz, and each `ioctl()` call costs 40 µs more in the kernel.
+
+```text title="Exercise 3: one reading, 24 clocks"
+        byte 0    byte 1    byte 2
+ MOSI ├─ 0x01 ──┼─ 0xB0 ──┼─ 0x00 ──┤
+ MISO ├─ ---- ──┼─ 0 b9b8 ┼─ b7..b0 ┤
+ CS   ┐                             ┌
+      └─────────────────────────────┘
+```
+
+**Given:**
+- Send byte 0: 0x01 (start bit); byte 1: bit 7 = 1 (single-ended), bits 6 to 4 = channel; byte 2: 0x00
+- The result is 10 bits: the low 2 bits of received byte 1, then received byte 2
+- Received bytes: 0x00, 0x02, 0x9C; reference 3.3 V
+- SPI clock 1 MHz; 40 µs of overhead for each `ioctl()`
+
+**Find:** byte 1 for channel 3, the raw value and the voltage, and the readings a second.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Byte 1.** $0\text{x}80 + 3 \times 16 = 0\text{x}B0 = 176$. ✅
+
+2. **Raw value.** $(0\text{x}02 \mathbin{\&} 3) \times 256 + 0\text{x}9C = 512 + 156 = 668$. ✅
+
+3. **Voltage.** $668 \times 3.3 / 1{,}024 = 2.153$ V. ✅
+
+4. **Readings a second.** Transfer $24 / 1\ \text{MHz} = 24$ µs, plus 40 µs: 64 µs, so 15,625 readings a second. For a 50 Hz motor current that is 312 readings in each cycle. ✅
+
+5. **The code.**
+
+   ```c
+   uint8_t tx[3] = { 0x01, 0x80 | (3 << 4), 0x00 };
+   uint8_t rx[3];
+   struct spi_ioc_transfer t = {
+       .tx_buf = (unsigned long)tx, .rx_buf = (unsigned long)rx,
+       .len = 3, .speed_hz = 1000000, .bits_per_word = 8,
+   };
+   ioctl(fd, SPI_IOC_MESSAGE(1), &t);
+   int raw = ((rx[1] & 0x03) << 8) | rx[2];
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="176" data-tol="0.5" data-label="Byte 1 for channel 3 (hex is fine)" /> <span data-check="668" data-tol="0.5" data-label="Raw value" /> <span data-check="2.153" data-unit="V" data-label="Voltage" /> <span data-check="15625" data-unit="per second" data-label="Readings a second" /> The overhead is larger than the transfer: a faster clock saves little, and a program in userspace also waits for the scheduler. For an exact sample rate, use the kernel's IIO driver with a hardware trigger. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Four energy meters on one serial line
+
+A plant room gateway reads four energy meters over Modbus RTU through an RS-485 adapter on `/dev/serial0`. Each reading asks one meter for 10 registers. Modbus RTU sends 11 bits for each byte (start, 8 data, even parity, stop) and needs 3.5 byte times of silence after each frame.
+
+```text title="Exercise 4: one poll of one meter"
+ Pi    ├req┤
+ meter      ··wait··├──── reply ────┤
+       ├──────────── one poll ─────────┤
+```
+
+**Given:**
+- 9,600 baud, 11 bits a byte
+- Request: 8 bytes; reply: 5 bytes plus 2 bytes for each register
+- The meter starts its reply 20 ms after the end of the request (this wait covers the silence after the request)
+- Silence of 3.5 byte times after the reply, before the next request
+
+**Find:** the time of one byte, the silence, the time of one poll, and the time to read all four meters.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **One byte.** $11 / 9{,}600 = 1.146$ ms. ✅
+
+2. **Silence.** $3.5 \times 1.146 = 4.01$ ms. ✅
+
+3. **Frames.** Request $8 \times 1.146 = 9.17$ ms. Reply $5 + 2 \times 10 = 25$ bytes, $25 \times 1.146 = 28.65$ ms. ✅
+
+4. **One poll.** Request, wait, reply, silence: $9.17 + 20 + 28.65 + 4.01 = 61.8$ ms. ✅
+
+5. **Four meters.** $4 \times 61.8 = 247$ ms: all four every 0.5 s with room to spare. At 19,200 baud it is 164 ms. ✅
+
+6. **Set up the port.**
+
+   ```sh
+   stty -F /dev/serial0 9600 cs8 parenb -parodd -cstopb raw -echo
+   ```
+   In C, use `cfsetspeed()` and `PARENB` in `termios`. ✅
+
+7. **Answer and check.** <span data-check="1.146" data-unit="ms" data-label="Time of one byte" /> <span data-check="4.01" data-unit="ms" data-label="Silence" /> <span data-check="61.8" data-unit="ms" data-label="One poll" /> <span data-check="247" data-unit="ms" data-label="All four meters" /> A faster baud rate shortens the frames and the silence, but not the meter's 20 ms wait, which is a third of each poll. ✅
+
+</Steps>
+
+</details>
 
 <EmbeddedLinuxRpiComments />
 
