@@ -1607,20 +1607,223 @@ Copy the daemon and the unit file to the Pi, then test each promise of the unit 
 <InArticleAd />
 
 
-<CardGrid>
-  <Card title="Exercise 1: Temperature Alert Service" icon="pencil">
-    Create a second systemd service (sensor-alertd) that connects to the sensor daemon's Unix socket every 10 seconds and checks if the temperature exceeds a configurable threshold. If it does, log a high-priority journal entry with `LOG_CRIT` and a custom field `ALERT_TYPE=temperature_high`. Use `OnFailure=` in the sensor-monitord unit to trigger an alert if the daemon fails to restart.
-  </Card>
-  <Card title="Exercise 2: systemd Timer for Log Rotation" icon="pencil">
-    Create a systemd timer unit (`sensor-log-export.timer`) that runs every hour. The corresponding service unit runs a shell script that exports the last hour of structured journal entries to a CSV file in `/var/log/sensor/`. Use `journalctl -o json` and a Python or shell script to extract the TEMPERATURE, PRESSURE, and HUMIDITY fields. Set up `LogsDirectory=` in the service so systemd creates the output directory automatically.
-  </Card>
-  <Card title="Exercise 3: cgroup Memory Limit Testing" icon="pencil">
-    Temporarily modify the daemon to allocate memory in a loop (simulate a memory leak). Set `MemoryMax=16M` in the unit file and observe what happens when the daemon exceeds the limit. Check `journalctl` for the OOM (Out of Memory) kill message. Then add `OOMPolicy=continue` and compare the behavior with the default `OOMPolicy=stop`.
-  </Card>
-  <Card title="Exercise 4: Multi-Sensor Support" icon="pencil">
-    Extend the daemon to support multiple I2C sensors by accepting a configuration file that lists I2C bus paths and addresses. Use `EnvironmentFile=` in the systemd unit to pass the config file path. Modify the shared memory ring buffer to include a sensor ID field in each reading, and update the client tool to filter by sensor ID.
-  </Card>
-</CardGrid>
+The exercises use this lesson's daemon and unit file: the daemon kicks both watchdogs every 5 s, `WatchdogSec=15`, `RestartSec=3`, the hardware watchdog resets the board after 15 s without a kick, `MemoryMax=32M`, `CPUQuota=25%`, and a ring buffer of 1,000 readings in shared memory. The Pi Zero 2 W has four cores and about 440 MB of memory for Linux.
+
+### Exercise 1: Which watchdog acts first
+
+A sensor daemon in a pump house hangs: the process exists but its loop has stopped. The daemon kicks the systemd watchdog and the hardware watchdog in the same loop, so both stop at the same moment. Find out which recovery happens.
+
+```text title="Exercise 1: two timers after the last kick"
+ last kick                         15 s
+ ├─────── systemd: WatchdogSec ──────┤ kill
+ ├─────── hardware: 15 s ────────────┤ reset
+```
+
+**Given:**
+- Kicks every 5 s; `WatchdogSec=15`; hardware timeout 15 s
+- `RestartSec=3`; the new daemon opens `/dev/watchdog` and kicks it 1.2 s after its start
+
+**Find:** the latest time after the last kick at which each timer acts, the time at which the new daemon would kick the hardware, and with `WatchdogSec=10` and `RestartSec=1`, the time of that kick and its margin to the reset.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **systemd.** It kills the daemon 15 s after the last `WATCHDOG=1`. ✅
+
+2. **Hardware.** The last write to `/dev/watchdog` was at the same moment, so the board resets at 15 s too. ✅
+
+3. **The restart.** $15 + 3 + 1.2 = 19.2$ s. The board was reset 4.2 s earlier: with equal times, a hung daemon always costs a full reboot, and the faster software recovery never runs. ✅
+
+4. **Shorter software timeout.** With `WatchdogSec=10` and `RestartSec=1`: $10 + 1 + 1.2 = 12.2$ s, a margin of $15 - 12.2 = 2.8$ s. The kicks every 5 s are now at half of `WatchdogSec`, the usual rule. ✅
+
+5. **The stronger design.** Let systemd itself kick the hardware, and keep the daemon on the systemd watchdog only:
+
+   ```ini
+   # /etc/systemd/system.conf
+   RuntimeWatchdogSec=15
+   ```
+   The board then resets only when systemd or the kernel stops, and a hung daemon is restarted. ✅
+
+6. **Answer and check.** <span data-check="15" data-unit="s" data-tol="0.5" data-label="Time to the reset" /> <span data-check="19.2" data-unit="s" data-label="Kick of the restarted daemon" /> <span data-check="12.2" data-unit="s" data-label="Kick with WatchdogSec=10, RestartSec=1" /> <span data-check="2.8" data-unit="s" data-label="Margin to the reset" /> Test it: `kill -STOP` the daemon and read `journalctl -b -1` after the board comes back. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Late wake-ups, stock against PREEMPT_RT
+
+A machine monitor samples a vibration sensor at 1 kHz from a `SCHED_FIFO` thread. A wake-up more than 500 µs late puts a sample in the wrong slot. You run `cyclictest` for one hour (3,600,000 wake-ups) on each kernel, with the same load.
+
+```text title="Exercise 2: the shape of the two histograms"
+ count│█
+      │██           stock
+      │███▄▂▁ ▁   ▁    ▁
+      └──────────────────── µs late
+        25  100   500  2000
+```
+
+**Given:** wake-ups in each latency band (µs late)
+
+| Band | Stock | PREEMPT_RT |
+|------|-------|------------|
+| 0 to 25 | 2,410,000 | 3,402,000 |
+| 25 to 50 | 1,151,200 | 196,400 |
+| 50 to 100 | 36,100 | 1,600 |
+| 100 to 200 | 2,180 | 0 |
+| 200 to 500 | 420 | 0 |
+| 500 to 1,000 | 82 | 0 |
+| 1,000 to 2,000 | 18 | 0 |
+
+**Find:** the late samples an hour and a day with each kernel, the share of stock wake-ups over 100 µs, and the share of stock late samples in parts per million.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Check the counts.** Each column adds to 3,600,000. ✅
+
+2. **Late with stock.** Over 500 µs: $82 + 18 = 100$ an hour, $100 \times 24 = 2{,}400$ a day. ✅
+
+3. **Late with PREEMPT_RT.** 0: its worst band ends at 100 µs. ✅
+
+4. **Over 100 µs, stock.** $2{,}180 + 420 + 82 + 18 = 2{,}700$, which is $2{,}700 / 3{,}600{,}000 = 0.075$ percent. ✅
+
+5. **Parts per million.** $100 / 3{,}600{,}000 = 27.8$ ppm. Rare, but 2,400 bad samples a day in a vibration record give false peaks in its spectrum. ✅
+
+6. **Answer and check.** <span data-check="100" data-tol="0.5" data-label="Late samples an hour, stock" /> <span data-check="2400" data-tol="0.5" data-label="Late samples a day, stock" /> <span data-check="0" data-tol="0.5" data-label="Late samples, PREEMPT_RT" /> <span data-check="0.075" data-unit="%" data-tol="0.001" data-label="Stock wake-ups over 100 µs" /> <span data-check="27.8" data-unit="ppm" data-label="Stock late samples" /> The averages of the two kernels differ little; the decision comes from the last rows. For a sample clock that must never slip, let an ADC or a microcontroller set the time and let Linux collect the blocks. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Memory and processor limits for five services
+
+A site gateway runs five services on the Pi Zero 2 W. You set `MemoryMax=` for each by one rule: 1.5 times its measured peak, rounded up to a whole 4 MB. All the limits together must fit in 75 percent of the memory, after the base system, so the rest is left for the page cache.
+
+```text title="Exercise 3: the memory, not to scale"
+ ┌──────┬─────────────────┬───────────┐
+ │ base │ service limits  │ cache     │
+ └──────┴─────────────────┴───────────┘
+ 0                                440 MB
+```
+
+**Given:**
+- Memory for Linux 440 MB; the base system uses 62 MB
+- Peaks, MB: sensor-monitord 3.1, mosquitto 5.2, gateway-datalogger 24, gateway-dashboard 38, camera capture 46
+- The camera capture uses 90 percent of one core for 1.5 s
+
+**Find:** the limit for each service, their sum, the budget, and the capture time with `CPUQuota=50%`.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Limits.** $1.5 \times 3.1 = 4.65 \to 8$; $1.5 \times 5.2 = 7.8 \to 8$; $1.5 \times 24 = 36 \to 36$; $1.5 \times 38 = 57 \to 60$; $1.5 \times 46 = 69 \to 72$ MB. ✅
+
+2. **Sum.** $8 + 8 + 36 + 60 + 72 = 184$ MB. ✅
+
+3. **Budget.** $0.75 \times 440 - 62 = 268$ MB. The limits fit with 84 MB to spare. The peaks together are only 116.3 MB, but they do not all come at once, and a limit is a ceiling, not a booking. ✅
+
+4. **Processor.** The capture needs 90 percent of a core for 1.5 s, which is 1.35 core-seconds. With `CPUQuota=50%` it takes $1.35 / 0.50 = 2.7$ s. Give it `CPUQuota=100%` and the dashboard a lower `CPUWeight=` instead. ✅
+
+5. **The unit lines.**
+
+   ```ini
+   # gateway-camera.service
+   [Service]
+   MemoryMax=72M
+   CPUQuota=100%
+   ```
+   Check with `systemctl show gateway-camera -p MemoryMax -p CPUQuotaPerSecUSec`. ✅
+
+6. **Answer and check.** <span data-check="184" data-unit="MB" data-tol="0.5" data-label="Sum of the limits" /> <span data-check="268" data-unit="MB" data-tol="0.5" data-label="Budget" /> <span data-check="2.7" data-unit="s" data-label="Capture time with CPUQuota=50%" /> A service that reaches `MemoryMax` is killed, and `Restart=` brings it back: watch for `oom-kill` in `journalctl` during the first week. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: How much history the daemon keeps
+
+The site manager asks two questions about the sensor daemon of a cold store: how far back the ring buffer reaches, and how long the journal keeps the readings. The daemon logs one structured journal entry for each reading.
+
+**Given:**
+- `struct sensor_reading`: three `double` and one `uint64_t`; the ring has two `uint32_t` before the array
+- `RING_CAPACITY` 1000; one reading a second
+- One structured entry takes 620 bytes in the journal; `SystemMaxUse=200M` (200 MiB)
+- `MemoryMax=32M` counts the shared memory the daemon writes
+
+**Find:** the size of the ring, the time it covers, the size for 24 hours of readings, the days of journal at 1 s and at 10 s, and the interval that gives 30 days.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **One reading.** $3 \times 8 + 8 = 32$ bytes. ✅
+
+2. **Ring.** $8 + 1{,}000 \times 32 = 32{,}008$ bytes. It covers 1,000 s, about 16.7 minutes. ✅
+
+3. **24 hours.** $86{,}400 \times 32 + 8 = 2{,}764{,}808$ bytes $= 2.64$ MiB, well inside `MemoryMax=32M`. Set `RING_CAPACITY` to 86400 in the shared header, and rebuild both programs. ✅
+
+4. **Journal at 1 s.** $620 \times 86{,}400 = 53.6$ MB a day: $200 \times 1{,}048{,}576 / 53{,}568{,}000 = 3.9$ days. ✅
+
+5. **Journal at 10 s.** 5.36 MB a day: 39.1 days. ✅
+
+6. **Interval for 30 days.** $620 \times 86{,}400 \times 30 / 209{,}715{,}200 = 7.7$ s, so log every 10 s, or log each reading at 1 s only in the ring and send a summary to the journal every minute. ✅
+
+7. **Answer and check.** <span data-check="32008" data-unit="bytes" data-tol="0.5" data-label="Size of the ring" /> <span data-check="2764808" data-unit="bytes" data-tol="0.5" data-label="Ring for 24 hours" /> <span data-check="3.9" data-unit="days" data-label="Journal at 1 s" /> <span data-check="39.1" data-unit="days" data-label="Journal at 10 s" /> <span data-check="7.7" data-unit="s" data-label="Interval for 30 days" /> The ring is lost at a reboot and the journal is not (with `Storage=persistent`): keep the long record in the journal or in a file, and the fast one in the ring. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 5: The start order at boot
+
+After a power cut, an HMI on a compressor must show readings as soon as possible. `systemd-analyze critical-chain sensor-monitord.service` shows what the daemon waits for. The times are from the start of userspace.
+
+```text title="Exercise 5: what the daemon waits for"
+ local-fs.target ──────┐
+ sysinit.target ───────┼──► sensor-monitord
+ dev-i2c\x2d1.device ──┘    (Type=notify)
+```
+
+**Given:**
+- `local-fs.target` reached at 0.9 s; `sysinit.target` at 1.3 s
+- `dev-i2c\x2d1.device` appears at 1.8 s: `i2c-dev` is a module, loaded by udev
+- The daemon needs 0.45 s from its start to `READY=1`
+- The kernel hands over to userspace 2.4 s after it starts
+- With `CONFIG_I2C_CHARDEV=y`, `/dev/i2c-1` appears at 0.2 s
+
+**Find:** the time at which the daemon is ready, from the start of userspace and from the kernel start, and the time saved with the driver built in.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **The latest dependency.** The daemon starts after all three: $\max(0.9, 1.3, 1.8) = 1.8$ s, the I2C device. ✅
+
+2. **Ready.** $1.8 + 0.45 = 2.25$ s from userspace, $2.25 + 2.4 = 4.65$ s from the kernel start. ✅
+
+3. **Driver built in.** Now $\max(0.9, 1.3, 0.2) = 1.3$ s, `sysinit.target`, and ready at $1.3 + 0.45 = 1.75$ s (4.15 s from the kernel). Saved: 0.5 s. ✅
+
+4. **Check the result.**
+
+   ```sh
+   systemd-analyze critical-chain sensor-monitord.service
+   systemd-analyze plot > boot.svg
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="2.25" data-unit="s" data-label="Ready, from userspace" /> <span data-check="4.65" data-unit="s" data-label="Ready, from the kernel start" /> <span data-check="0.5" data-unit="s" data-tol="0.01" data-label="Time saved" /> Only the latest dependency counts: making `local-fs.target` faster would save nothing here. ✅
+
+</Steps>
+
+</details>
 
 <EmbeddedLinuxRpiComments />
 
