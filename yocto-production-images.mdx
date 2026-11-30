@@ -1029,20 +1029,175 @@ LICENSE_FLAGS_ACCEPTED = "commercial_ffmpeg commercial_x264"
 <InArticleAd />
 
 
-<CardGrid>
-  <Card title="Exercise 1: Add a Web Dashboard Recipe" icon="pencil">
-    Write a BitBake recipe for a lightweight web dashboard (using Python Flask or a static HTML page served by lighttpd) that displays real-time sensor readings. The recipe should depend on sensor-query, install a systemd service that starts the web server at boot, and be included in the image via IMAGE_INSTALL. Test the dashboard by accessing it from a browser on your development machine.
-  </Card>
-  <Card title="Exercise 2: Implement OTA Update Script" icon="pencil">
-    Write a complete OTA update script that: (a) downloads a new rootfs image from an HTTP server, (b) verifies its SHA256 checksum, (c) writes it to the inactive partition, (d) switches the boot slot, and (e) reboots. Include a post-boot verification step that reverts to the previous partition if the sensor daemon fails to start within 60 seconds. Package the script as a Yocto recipe.
-  </Card>
-  <Card title="Exercise 3: Multi-Machine Build" icon="pencil">
-    Add a second MACHINE target (raspberrypi4-64) to your build and produce images for both the Pi Zero 2 W and the Pi 4. Use a single set of application recipes and a shared sstate cache. Compare the image sizes and boot times. Document any recipe changes needed to support both machines.
-  </Card>
-  <Card title="Exercise 4: Automated CI Build" icon="pencil">
-    Set up a CI pipeline (using GitHub Actions or GitLab CI) that builds the Yocto image inside a Docker container whenever a commit is pushed to the meta-siliconwit-rpi repository. The pipeline should: fetch layers from the kas YAML file, build the image, run a basic validation (check that the manifest includes sensor-monitord), and archive the output image as a build artifact. Use the shared sstate cache to keep build times under 30 minutes.
-  </Card>
-</CardGrid>
+The exercises use this lesson's card layout: `boot` 64, `rootfsA` 512, `rootfsB` 512 and `data` 256, each with `--align 4096`. wic counts these sizes in MiB and the alignment in KiB, so every partition starts on a 4 MiB boundary. U-Boot falls back to the old slot after `max_boot_attempts` = 3 failed boots.
+
+### Exercise 1: The A/B card, sector by sector
+
+A fleet of gateways is installed on 8 GB cards. A first-boot script grows `data` to the end of the card, and a factory test reads each partition's start from `/sys/block/mmcblk0/mmcblk0pN/start` (in 512-byte sectors) to prove the card was written with this layout.
+
+```text title="Exercise 1: the card, not to scale"
+ ┌──┬────┬──────────┬──────────┬────────┐
+ │  │boot│ rootfsA  │ rootfsB  │ data → │
+ └──┴────┴──────────┴──────────┴────────┘
+ 0  4 MiB                          end
+```
+
+**Given:**
+- First partition at 4 MiB; sizes 64, 512, 512 and 256 MiB, one after the other
+- Card: 7,948,206,080 bytes; one sector 512 bytes; 1 MiB = 2,048 sectors
+
+**Find:** the start sector of each partition, the size of the image file, the size of `data` after it grows to the end of the card, and the share of the card the two root slots take.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Starts in MiB.** boot at 4, rootfsA at $4 + 64 = 68$, rootfsB at $68 + 512 = 580$, data at $580 + 512 = 1{,}092$. ✅
+
+2. **Starts in sectors.** $\times 2{,}048$: 8,192 (0x2000), 139,264 (0x22000), 1,187,840 (0x122000), 2,236,416 (0x222000). ✅
+
+3. **Image file.** It ends with data: $1{,}092 + 256 = 1{,}348$ MiB. ✅
+
+4. **data, grown.** The card is $7{,}948{,}206{,}080 / 1{,}048{,}576 = 7{,}580$ MiB, so data becomes $7{,}580 - 1{,}092 = 6{,}488$ MiB (6.34 GiB). ✅
+
+5. **Two root slots.** $1{,}024 / 7{,}580 = 13.5$ percent of the card: the price of an update that can be undone. ✅
+
+6. **The factory test.**
+
+   ```sh
+   for p in 1:8192 2:139264 3:1187840 4:2236416; do
+       n=${p%%:*}; want=${p##*:}
+       [ "$(cat /sys/block/mmcblk0/mmcblk0p$n/start)" -eq "$want" ] || echo "p$n wrong"
+   done
+   ```
+   ✅
+
+7. **Answer and check.** <span data-check="139264" data-tol="0.5" data-label="Start sector of rootfsA (hex is fine)" /> <span data-check="1187840" data-tol="0.5" data-label="Start sector of rootfsB (hex is fine)" /> <span data-check="2236416" data-tol="0.5" data-label="Start sector of data (hex is fine)" /> <span data-check="1348" data-unit="MiB" data-tol="0.5" data-label="Size of the image file" /> <span data-check="6488" data-unit="MiB" data-tol="0.5" data-label="Size of data after growing" /> Every start is a multiple of 8,192 sectors (4 MiB), which suits the erase blocks of most cards. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: The data cost of an update
+
+120 gateways on cold stores reach the internet through LTE routers on a metered plan. You plan one update a month. Three ways to send it are possible: the raw 512 MiB partition, the root filesystem image compressed with zstd, or a delta against the running version.
+
+```text title="Exercise 2: data for one year, not to scale"
+ raw   ████████████████████████████████
+ zstd  ████
+ delta █
+```
+
+**Given:**
+- Raw slot: 512 MiB; zstd image: 62 MB; delta: 9 MB
+- 120 gateways, 12 updates a year
+- Data costs USD 2.50 for each GB
+- The LTE link gives 2 Mbit/s
+
+**Find:** the data a year and its cost for each way, and the download time of one update for each.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Raw.** $512 \times 1{,}048{,}576 \times 120 \times 12 = 773.1$ GB a year, USD 1,933. Download $536.9 \text{ MB} \times 8 / 2 \text{ Mbit/s} = 2{,}147$ s, 36 minutes. ✅
+
+2. **zstd.** $62 \times 120 \times 12 = 89{,}280$ MB = 89.3 GB, USD 223. Download $62 \times 8 / 2 = 248$ s. Most of the raw slot is empty, and empty blocks compress to almost nothing. ✅
+
+3. **Delta.** $9 \times 1{,}440 = 12{,}960$ MB = 13.0 GB, USD 32.4. Download 36 s. ✅
+
+4. **The choice.** Send zstd images, with a delta for small fixes. A delta needs the exact old version on the device, so keep the full image as the fallback. ✅
+
+5. **Write it on the device.**
+
+   ```sh
+   curl -fsS "$URL" | zstd -d | dd of=$TARGET_DEV bs=4M conv=fsync
+   ```
+   Check its SHA-256 before you switch `boot_slot`. ✅
+
+6. **Answer and check.** <span data-check="773" data-unit="GB" data-label="Data a year, raw" /> <span data-check="89.3" data-unit="GB" data-label="Data a year, zstd" /> <span data-check="223" data-unit="USD" data-label="Cost a year, zstd" /> <span data-check="248" data-unit="s" data-label="Download time, zstd" /> The download of the raw slot is so long that an LTE drop would restart it many times; resumable downloads matter as much as size. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: How long a bad update keeps a gateway down
+
+An update has a fault: the data logger never passes its self-test. Each failed boot is counted, and after `max_boot_attempts` failed boots U-Boot starts the old slot. The lesson leaves the counting in `bootcmd` to you.
+
+```text title="Exercise 3: three failed boots, then the old slot"
+  try 1      try 2      try 3     old
+ ├boot┼test┤├boot┼test┤├boot┼test┤├boot┤
+```
+
+**Given:**
+- Boot to the self-test: 14 s
+- Self-test time limit: 60 s, then the watchdog reboots the board
+- `max_boot_attempts=3`
+- A second fault: the new kernel hangs at once, and the 15 s hardware watchdog reboots it
+
+**Find:** the longest time from the first boot of the bad update to a running old slot, for the failed self-test and for the hung kernel.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **One failed try.** $14 + 60 = 74$ s. ✅
+
+2. **Self-test fault.** $3 \times 74 + 14 = 236$ s, about 3.9 minutes. ✅
+
+3. **Hung kernel.** Each try ends 15 s after the hang. Take the hang at the end of the 14 s boot, the worst case: $3 \times (14 + 15) + 14 = 101$ s. ✅
+
+4. **The counting in bootcmd.**
+
+   ```text
+   bootcmd=if test ${boot_attempts} -ge ${max_boot_attempts}; then if test ${boot_slot} -eq 0; then setenv boot_slot 1; else setenv boot_slot 0; fi; setenv boot_attempts 0; fi; setexpr boot_attempts ${boot_attempts} + 1; saveenv; run select_root; run boot_kernel
+   ```
+   After a passed self-test, the system runs `fw_setenv boot_attempts 0`. ✅
+
+5. **Answer and check.** <span data-check="236" data-unit="s" data-label="Down time, failed self-test" /> <span data-check="101" data-unit="s" data-label="Down time, hung kernel" /> A shorter self-test limit shortens the first case most: 30 s would give $3 \times 44 + 14 = 146$ s. During this time the nodes keep their readings, so make sure they can hold 4 minutes of data. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Writing 400 cards at the factory
+
+The production line writes the image to 400 cards for a new batch of gateways. `dd` writes every byte of the 1,348 MiB image, including the empty parts of the partitions. `bmaptool` writes only the blocks that hold data, listed in the `.wic.bmap` file that Yocto makes with `IMAGE_FSTYPES += "wic.bmap"`.
+
+**Given:**
+- Image: 1,348 MiB; blocks with data: 230 MiB
+- The card writer writes at 18 MB/s
+- One card writer
+
+**Find:** the time to write one card with each tool, and the hours for 400 cards.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **dd, one card.** $1{,}348 \times 1{,}048{,}576 / 18 \times 10^6 = 78.5$ s. ✅
+
+2. **bmaptool, one card.** $230 \times 1{,}048{,}576 / 18 \times 10^6 = 13.4$ s. ✅
+
+3. **400 cards.** dd: $400 \times 78.5 = 31{,}400$ s = 8.7 hours. bmaptool: $400 \times 13.4 = 5{,}360$ s = 1.5 hours. ✅
+
+4. **The command.**
+
+   ```sh
+   bmaptool copy siliconwit-image-sensor-raspberrypi0-2w-64.rootfs.wic.bz2 /dev/sdX
+   ```
+   It finds the `.bmap` file beside the image and checks each block range against its checksum. ✅
+
+5. **Answer and check.** <span data-check="78.5" data-unit="s" data-label="dd, one card" /> <span data-check="13.4" data-unit="s" data-label="bmaptool, one card" /> <span data-check="8.7" data-unit="h" data-label="dd, 400 cards" /> <span data-check="1.5" data-unit="h" data-label="bmaptool, 400 cards" /> bmaptool leaves old data in the skipped blocks of a used card; that is harmless, because the file systems do not read blocks they did not write. ✅
+
+</Steps>
+
+</details>
 
 <EmbeddedLinuxRpiComments />
 
