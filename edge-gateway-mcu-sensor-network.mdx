@@ -2013,7 +2013,7 @@ Use the A/B root filesystem layout of the Yocto lesson. An update of a gateway t
 A bad update then cannot leave the gateway offline for good.
 
 :::tip[Instrument it]
-This gateway is the instrumentation layer: the MCU nodes do the [sensing and actuating](/education/sensor-actuator-interfacing-stm32/), and the Pi collects, buffers, and forwards. Give the gateway itself something to report too (CPU temperature, link quality, queue depth, free disk), so you can see the health of the gateway and not only of the sensors. Point the upstream side at a broker you run, or at [siliconwit.io](https://siliconwit.io), and the whole fleet becomes one place to watch, alert on and command, while the gateway keeps its local record when the link drops; either works with any MQTT client.
+This gateway is the collection layer: the MCU nodes sense and act, and the Pi collects, buffers and forwards. Give the gateway its own health readings too: CPU temperature from the SoC, Wi-Fi or LoRa link quality, queue depth and free disk, published on their own topic every minute. A queue that grows or a disk that fills then shows as a trend long before the gateway drops data, and the local buffer keeps the record when the link is down. Point the upstream side at a broker you run, or at [siliconwit.io](https://siliconwit.io), our monitoring service, which keeps the whole fleet in one record with alerts.
 :::
 
 ## What You Have Built
