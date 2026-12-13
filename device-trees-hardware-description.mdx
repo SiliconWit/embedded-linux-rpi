@@ -833,7 +833,7 @@ grep -A 5 "bme280" runtime-tree.dts
   </Card>
   <Card title="Missing status property" icon="error">
     **Symptom:** Node exists in the tree but driver does not load.
-    **Fix:** Ensure `status = "okay"` is set on both the bus node (i2c1) and the device node (bme280).
+    **Fix:** A node with no `status` is already enabled, so look for a node that the base tree sets to `"disabled"`. On the Pi that is usually the bus: set `status = "okay"` on `i2c1` (or enable it with `dtparam=i2c_arm=on`), and check that nothing sets your device node to `"disabled"`.
   </Card>
   <Card title="Overlay not loading" icon="error">
     **Symptom:** No trace of your node in `/proc/device-tree/`.
