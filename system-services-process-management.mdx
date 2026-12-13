@@ -1083,7 +1083,7 @@ sudo kill -STOP $(pidof sensor-monitord)
 
 # Within 10 seconds, systemd detects the missing heartbeat:
 journalctl -u sensor-monitord --since "1 minute ago"
-# You will see: "Watchdog timeout (limit 15s)!"
+# You will see: "Watchdog timeout (limit 10s)!"
 # Followed by: "sensor-monitord.service: Watchdog timeout..."
 # Then: "sensor-monitord.service: Main process exited, code=killed, status=6/ABRT"
 # Then: "sensor-monitord.service: Scheduled restart job..."
