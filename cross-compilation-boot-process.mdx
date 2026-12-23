@@ -24,8 +24,11 @@ import { Card, CardGrid, Badge, Steps, LinkButton, FileTree } from '@astrojs/sta
 
 
 import EmbeddedLinuxRpiComments from '../../../../components/embedded-linux-rpi/EmbeddedLinuxRpiComments.astro';
+import LessonAudio from '../../../../components/LessonAudio.astro';
 
 On a microcontroller, your program is the only software on the chip. On a Linux board, your program is the last link of a chain: firmware starts the board, a kernel takes control of the hardware, a set of files is found on the card, and only then your code runs. When one link is missing the board does not start, and a ready-made system image gives you no way to find which one. In this lesson you build every link by hand for a Raspberry Pi Zero 2 W. You compile a C program on your PC for the board's ARM processor (this is cross-compilation), prepare a microSD card with the firmware, a kernel and a minimal root filesystem, and watch "Hello from custom Linux!" arrive on a serial console at first boot. #EmbeddedLinux #CrossCompilation #BootProcess
+
+<LessonAudio src="/media/lesson-audio/embedded-linux-rpi/cross-compilation-boot-process-85ebe10d.mp3" minutes={4} />
 
 ## What We Are Building
 
