@@ -41,7 +41,7 @@ Two programs. The sensor daemon (sensor-monitord) reads the BME280 every second,
 | IPC (primary) | Unix domain socket (/run/sensor-monitor.sock) |
 | IPC (secondary) | POSIX shared memory ring buffer (recent 1000 readings) |
 | Scheduling | SCHED_FIFO priority 50 (with PREEMPT_RT kernel) |
-| Restart policy | on-failure, 3-second delay, max 5 starts in 60 seconds |
+| Restart policy | on-failure, 1-second delay, max 5 starts in 60 seconds |
 | Resource limits | MemoryMax=32M, CPUQuota=25% |
 
 ## Why systemd for Embedded?
@@ -53,7 +53,7 @@ On a microcontroller, `main()` starts at reset and nothing else exists. On Linux
 
 BusyBox init, which you used in the Buildroot image, runs numbered shell scripts one after another and does nothing more. If your program crashes an hour later, it stays dead. If it starts before the I2C device exists, it fails at boot. You can write shell code for each case, but that is new code with its own faults. systemd has these functions built in, and you ask for each with one line in a settings file.
 
-While the daemon is active it must report every few seconds that it is alive. A crash or a missed report moves it to failed, and systemd starts it again after 3 seconds.
+While the daemon is active it must report every few seconds that it is alive. A crash or a missed report moves it to failed, and systemd starts it again after 1 second.
 
 ```text
   systemctl start sensor-monitord
